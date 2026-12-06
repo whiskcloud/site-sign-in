@@ -254,7 +254,7 @@ footer.site { border-top: 1px solid var(--line); padding: 28px 0 40px; color: va
 @media (max-width: 560px) { .demo-actions { grid-template-columns: 1fr; } }
 
 /* ----- The kiosk and the visitor's phone ----- */
-body.kiosk { min-height: 100dvh; background: radial-gradient(120% 80% at 100% 0%, var(--accent-soft), transparent 60%), var(--bg); font-size: 19px; overflow-x: hidden; }
+body.kiosk { min-height: 100dvh; background: var(--bg); font-size: 19px; overflow-x: hidden; }
 .k-top { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 22px clamp(20px, 4vw, 48px); }
 .k-top .brand { font-size: 1.2rem; }
 .k-top .where { color: var(--muted); font-weight: 560; display: flex; gap: 6px; align-items: center; font-size: .95rem; }
