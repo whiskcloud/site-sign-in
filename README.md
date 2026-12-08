@@ -10,7 +10,7 @@ Site sign-in for visitors and contractors, also called visitor management: a tab
 
 Paste this into Claude Code, Codex, Cursor or any coding agent:
 
-> Read https://whisk.run/skill. Then clone https://github.com/Whisk-Hosting/site-sign-in, deploy it to Whisk as a new app, and give me its address.
+> Read https://whisk.run/skill. Then clone https://github.com/whiskcloud/site-sign-in, deploy it to Whisk as a new app, and give me its address.
 
 Your agent signs you up to Whisk if you're new, deploys the app, and gives you its address. It comes with sample data so every screen has something to show.
 
