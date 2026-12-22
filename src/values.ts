@@ -8,7 +8,7 @@ export const all = (v: unknown) => (Array.isArray(v) ? v : v === undefined ? [] 
 
 export const posInt = (v: unknown) => {
   const n = Number(v);
-  return Number.isInteger(n) && n > 0 ? n : 0;
+  return Number.isInteger(n) && n > 0 && n < 2 ** 31 ? n : 0;
 };
 
 export const isProbe = (method: string, probe: string | undefined) => method === "POST" && !!probe;
@@ -20,3 +20,9 @@ export const reference = (requestId: string) => requestId.replace(/[^A-Za-z0-9_-
 export const isTeam = (audience: string | undefined) => audience === "team";
 
 export const isAnonymous = (id: { audience: string }) => id.audience === "anonymous";
+
+export const actor = (id: { name?: string; email?: string }) => id.name || id.email || "someone";
+
+export const loginPath = (demo: boolean, path: string) => (demo ? "/" : `/.whisk/login?return=${encodeURIComponent(path)}`);
+
+export const stopDelay = (graceSeconds: string | undefined) => (Number(graceSeconds ?? 28) - 2) * 1000;

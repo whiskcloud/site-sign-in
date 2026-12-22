@@ -1,4 +1,4 @@
-import { isDay, isPublicUrl, type Induction, type Question } from "./model.js";
+import { isDay, isPublicUrl, type Company, type Induction, type Question, type VisitorType } from "./model.js";
 import type { Settings } from "./store.js";
 import { all, bool, posInt, text } from "./values.js";
 
@@ -6,10 +6,10 @@ type Body = Readonly<Record<string, unknown>>;
 
 export const pairedCount = (kiosks: readonly { paired_at: Date | null }[]) => kiosks.filter((k) => k.paired_at).length;
 
-export const typeQuestions = (body: Body) =>
+const typeQuestions = (body: Body) =>
   Array.from({ length: 12 }, (_, i) => ({ label: text(body[`q${i}`], 160), required: bool(body[`q${i}_required`]) })).filter((q) => q.label);
 
-export const chosenInductions = (body: Body, inductions: readonly { id: number }[]) => {
+const chosenInductions = (body: Body, inductions: readonly { id: number }[]) => {
   const known = new Set(inductions.map((i) => i.id));
   return all(body.inductions).map(Number).filter((id) => known.has(id));
 };
@@ -89,4 +89,32 @@ export const settingsErrors = (next: ReturnType<typeof editedSettings>) => ({
   ...(next.chat_webhook_url && !isPublicUrl(next.chat_webhook_url) ? { chat_webhook_url: "Use the https address Slack or Teams gave you." } : {}),
   ...(next.email_from && !looksLikeAddress(next.email_from) ? { email_from: "Check the address." } : {}),
   ...(next.admin_email && !looksLikeAddress(next.admin_email) ? { admin_email: "Check the address." } : {}),
+});
+
+export const nextKioskName = (kiosks: readonly unknown[]) => `Kiosk ${kiosks.length + 1}`;
+
+export const editedType = (t: VisitorType, body: Body, inductions: readonly { id: number }[]): VisitorType => ({
+  ...t,
+  name: text(body.name, 80) || t.name,
+  icon: text(body.icon, 30) || t.icon,
+  ask_company: bool(body.ask_company),
+  ask_phone: bool(body.ask_phone),
+  ask_email: bool(body.ask_email),
+  ask_host: bool(body.ask_host),
+  photo: bool(body.photo),
+  contractor: bool(body.contractor),
+  questions: typeQuestions(body),
+  induction_ids: chosenInductions(body, inductions),
+  archived: bool(body.archived),
+});
+
+export const editedPerson = (body: Body) => ({ name: text(body.name, 120), email: text(body.email, 200).toLowerCase(), site: posInt(body.site) || null, archived: bool(body.archived) });
+
+export const editedCompany = (co: Company, body: Body) => ({
+  id: co.id,
+  name: text(body.name, 120) || co.name,
+  contact_email: text(body.contact_email, 200),
+  insurance_expires: dayOrNull(body.insurance_expires),
+  licence_expires: dayOrNull(body.licence_expires),
+  archived: bool(body.archived),
 });

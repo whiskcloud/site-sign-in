@@ -171,6 +171,9 @@ export const admit = (type: Pick<VisitorType, "contractor">, company: Company | 
 export const expiryWarningDue = (c: Pick<Company, "insurance_expires" | "licence_expires" | "archived"> & { warned_at: Date | null }, today: string) =>
   !c.archived && c.warned_at === null && companyState(c, today).state === "soon";
 
+export const companiesToWarn = <C extends Parameters<typeof expiryWarningDue>[0]>(companies: readonly C[], today: string, adminEmail: string) =>
+  adminEmail ? companies.filter((c) => expiryWarningDue(c, today)) : [];
+
 export type Details = { name: string; company: string; phone: string; email: string; host_id: number | null; answers: { label: string; answer: string }[] };
 export type Checked = { ok: true; details: Details } | { ok: false; details: Details; errors: Record<string, string> };
 

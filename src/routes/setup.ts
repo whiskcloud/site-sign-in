@@ -1,258 +1,303 @@
-//purity:shell
-import { randomBytes } from "node:crypto";
-import { setCookie } from "hono/cookie";
-import { makeKey } from "../api-model.js";
 import { html } from "hono/html";
-import { isDemo } from "../demo.js";
-import { isColor, localDay, questionProblems } from "../model.js";
-import { baseUrl } from "../notify.js";
-import { chosenInductions, contentChanged, dayOrNull, editedInduction, editedSettings, inductionQuestions, moveDirection, pairedCount, settingsErrors, setupUpload, typeQuestions, uploadIdFrom, type SetupUpload } from "../setup-rules.js";
-import * as store from "../store.js";
+import { adminRefusal, backLink, flash, notFound, redirect, seeOther, staffRefusal, type Answer, type On, type PageHandler, type PageRequest } from "../answers.js";
+import { isColor, localDay, questionProblems, type Company, type Induction, type Site } from "../model.js";
+import { when, type Io } from "../ports.js";
+import { contentChanged, editedCompany, editedInduction, editedPerson, editedSettings, editedType, inductionQuestions, moveDirection, nextKioskName, pairedCount, settingsErrors, setupUpload, uploadIdFrom, type SetupUpload } from "../setup-rules.js";
+import { kioskCookie } from "../signin-flow.js";
+import type { Settings } from "../store.js";
+import { actor, bool, posInt, text } from "../values.js";
 import { inductionPage as inductionPreview } from "../views/kiosk.js";
-import { kioskLayout } from "../views/layout.js";
+import { kioskLayout, type Html } from "../views/layout.js";
 import * as v from "../views/setup.js";
-import { actor, adminOnly, bool, flash, form, idParam, notFound, posInt, render, staffOnly, text, who, type App, type C } from "../web.js";
-import { log, whiskApi } from "../whisk.js";
-import { KIOSK_COOKIE, posterUrl, qr } from "./signin.js";
+import type { App } from "../web.js";
 
-const page = (c: C, tab: v.Tab, title: string, body: Parameters<typeof v.frame>[2], actions?: Parameters<typeof v.frame>[4], status: 200 | 400 = 200) =>
-  render(c, title, v.frame(tab, title, body, flash(c), actions), { nav: "setup", status });
+const idOf = (req: PageRequest, name = "id") => posInt(req.param(name));
 
-export const setupRoutes = (app: App) => {
-  app.use("/setup", staffOnly, adminOnly);
-  app.use("/setup/*", staffOnly, adminOnly);
-  app.get("/setup", (c) => c.redirect("/setup/sites"));
+const page = (req: PageRequest, tab: v.Tab, title: string, body: Parameters<typeof v.frame>[2], actions?: Html, status?: 400): Answer => ({
+  page: { title, body: v.frame(tab, title, body, flash(req), actions), nav: "setup" },
+  status,
+});
 
-  app.get("/setup/sites", async (c) => {
-    const sites = await store.sites(true);
-    const counts = new Map(await Promise.all(sites.map(async (s) => [s.id, pairedCount(await store.kiosks(s.id))] as [number, number])));
-    return page(c, "sites", "Sites", v.sitesPage(sites, counts));
-  });
-  app.post("/setup/sites", async (c) => {
-    const name = text((await form(c)).name, 120);
-    if (!name) return c.redirect("/setup/sites", 303);
-    return c.redirect(`/setup/sites/${await store.addSite(name, "")}?ok=added`, 303);
-  });
+const posterUrl = (io: Io, site: Site) => `${io.publicUrl()}/s/${site.poster_token}`;
 
-  const sitePage = async (c: C, pairing?: { code: string }): Promise<Response> => {
-    const site = await store.site(idParam(c));
-    if (!site) return notFound(c, "site");
-    const s = await store.settings();
-    const pairUrl = `${baseUrl()}/kiosk/pair`;
-    return page(
-      c,
-      "sites",
-      site.name,
-      v.sitePage({ site, kiosks: await store.kiosks(site.id), tz: s.timezone, now: new Date(), posterQr: await qr(posterUrl(site)), posterUrl: posterUrl(site), pairing: pairing ? { code: pairing.code, url: pairUrl, qr: await qr(pairUrl) } : undefined }),
-      html`<a class="btn ghost" href="/setup/sites">All sites</a>`,
-    );
-  };
-  app.get("/setup/sites/:id", (c) => sitePage(c));
-  app.post("/setup/sites/:id", async (c) => {
-    const body = await form(c);
-    const name = text(body.name, 120);
-    if (name) await store.saveSite(idParam(c), name, text(body.address, 200), bool(body.archived));
-    return c.redirect(`/setup/sites/${idParam(c)}?ok=saved`, 303);
-  });
-  app.post("/setup/sites/:id/new-poster", async (c) => {
-    await store.newPoster(idParam(c));
-    return c.redirect(`/setup/sites/${idParam(c)}?ok=poster`, 303);
-  });
-  app.get("/setup/sites/:id/poster", async (c) => {
-    const site = await store.site(idParam(c));
-    if (!site) return notFound(c, "site");
-    return render(c, "Poster", v.posterPage({ s: await store.settings(), site, qr: await qr(posterUrl(site)) }), { nav: "setup", poster: true });
-  });
-  app.post("/setup/sites/:id/kiosks", async (c) => {
-    const site = await store.site(idParam(c));
-    if (!site) return notFound(c, "site");
-    const n = (await store.kiosks(site.id)).length + 1;
-    const { code } = await store.addKiosk(site.id, `Kiosk ${n}`);
-    return sitePage(c, { code });
-  });
-  app.post("/setup/sites/:id/this-device", async (c) => {
-    const site = await store.site(idParam(c));
-    if (!site) return notFound(c, "site");
-    const n = (await store.kiosks(site.id)).length + 1;
-    const { code } = await store.addKiosk(site.id, `Kiosk ${n}`);
-    const cookie = await store.pairKiosk(code);
-    if (cookie) setCookie(c, KIOSK_COOKIE, cookie, { httpOnly: true, secure: true, sameSite: "Lax", path: "/", maxAge: 3650 * 86400 });
-    return c.redirect("/kiosk", 303);
-  });
-  app.post("/setup/sites/:id/kiosks/:kiosk/delete", async (c) => {
-    await store.removeKiosk(idParam(c, "kiosk"), idParam(c));
-    return c.redirect(`/setup/sites/${idParam(c)}?ok=removed`, 303);
-  });
+const sitesList: PageHandler = (io, req) =>
+  io.store.sites(true).then((sites) =>
+    io
+      .all(sites.map((s) => io.store.kiosks(s.id).then((found): [number, number] => [s.id, pairedCount(found)])))
+      .then((counts) => page(req, "sites", "Sites", v.sitesPage(sites, new Map(counts)))),
+  );
 
-  app.get("/setup/types", async (c) => page(c, "types", "Visitor types", v.typesPage(await store.types(true), await store.inductions(true))));
-  app.post("/setup/types", async (c) => {
-    const name = text((await form(c)).name, 80);
-    if (!name) return c.redirect("/setup/types", 303);
-    return c.redirect(`/setup/types/${await store.addType(name)}?ok=added`, 303);
-  });
-  app.get("/setup/types/:id", async (c) => {
-    const t = await store.type(idParam(c));
-    if (!t) return notFound(c, "visitor type");
-    return page(c, "types", t.name, v.typePage(t, await store.inductions()), html`<a class="btn ghost" href="/setup/types">All types</a>`);
-  });
-  app.post("/setup/types/:id", async (c) => {
-    const t = await store.type(idParam(c));
-    if (!t) return notFound(c, "visitor type");
-    const body = await form(c);
-    const inductionIds = chosenInductions(body, await store.inductions(true));
-    await store.saveType({
-      ...t,
-      name: text(body.name, 80) || t.name,
-      icon: text(body.icon, 30) || t.icon,
-      ask_company: bool(body.ask_company),
-      ask_phone: bool(body.ask_phone),
-      ask_email: bool(body.ask_email),
-      ask_host: bool(body.ask_host),
-      photo: bool(body.photo),
-      contractor: bool(body.contractor),
-      questions: typeQuestions(body),
-      induction_ids: inductionIds,
-      archived: bool(body.archived),
+const adding =
+  (path: string, max: number, add: (io: Io, name: string) => Promise<number>): PageHandler =>
+  (io, req) =>
+    req.form().then((body) => {
+      const name = text(body.name, max);
+      return name ? add(io, name).then((id) => seeOther(`${path}/${id}?ok=added`)) : seeOther(path);
     });
-    return c.redirect(`/setup/types/${t.id}?ok=saved`, 303);
-  });
-  app.post("/setup/types/:id/move", async (c) => {
-    await store.moveType(idParam(c), moveDirection((await form(c)).by));
-    return c.redirect("/setup/types", 303);
+
+const addSite = adding("/setup/sites", 120, (io, name) => io.store.addSite(name, ""));
+const addType = adding("/setup/types", 80, (io, name) => io.store.addType(name));
+const addInduction = adding("/setup/inductions", 120, (io, name) => io.store.addInduction(name));
+const addContractor = adding("/setup/contractors", 120, (io, name) => io.store.addCompany(name));
+
+type Pairing = { code: string };
+
+const pairingShown = (io: Io, pairing: Pairing | undefined) => {
+  if (!pairing) return Promise.resolve(undefined);
+  const url = `${io.publicUrl()}/kiosk/pair`;
+  return io.qr(url).then((qr) => ({ code: pairing.code, url, qr }));
+};
+
+const siteView = (io: Io, req: PageRequest, site: Site, pairing?: Pairing) =>
+  io.store.settings().then((s) =>
+    io.store.kiosks(site.id).then((kiosks) => {
+      const now = io.now();
+      const url = posterUrl(io, site);
+      return io.qr(url).then((posterQr) =>
+        pairingShown(io, pairing).then((shown) =>
+          page(req, "sites", site.name, v.sitePage({ site, kiosks, tz: s.timezone, now, posterQr, posterUrl: url, pairing: shown }), backLink("/setup/sites", "All sites")),
+        ),
+      );
+    }),
+  );
+
+const withSite =
+  (next: (io: Io, req: PageRequest, site: Site) => Answer | Promise<Answer>): PageHandler =>
+  (io, req) =>
+    io.store.site(idOf(req)).then((site) => (site ? next(io, req, site) : notFound("site")));
+
+const sitePage = withSite((io, req, site) => siteView(io, req, site));
+
+const saveSite: PageHandler = (io, req) =>
+  req.form().then((body) => {
+    const name = text(body.name, 120);
+    return when(name, () => io.store.saveSite(idOf(req), name, text(body.address, 200), bool(body.archived))).then(() => seeOther(`/setup/sites/${idOf(req)}?ok=saved`));
   });
 
-  app.get("/setup/inductions", async (c) => page(c, "inductions", "Inductions", v.inductionsPage(await store.inductions(true))));
-  app.post("/setup/inductions", async (c) => {
-    const title = text((await form(c)).name, 120);
-    if (!title) return c.redirect("/setup/inductions", 303);
-    return c.redirect(`/setup/inductions/${await store.addInduction(title)}?ok=added`, 303);
+const newPoster: PageHandler = (io, req) => io.store.newPoster(idOf(req)).then(() => seeOther(`/setup/sites/${idOf(req)}?ok=poster`));
+
+const poster = withSite((io, _, site) =>
+  io.store.settings().then((s) => io.qr(posterUrl(io, site)).then((qr): Answer => ({ page: { title: "Poster", body: v.posterPage({ s, site, qr }), nav: "setup", poster: true } }))),
+);
+
+const newKiosk = (io: Io, site: Site) => io.store.kiosks(site.id).then((found) => io.store.addKiosk(site.id, nextKioskName(found)));
+
+const addKiosk = withSite((io, req, site) => newKiosk(io, site).then(({ code }) => siteView(io, req, site, { code })));
+
+const thisDevice = withSite((io, _, site) =>
+  newKiosk(io, site)
+    .then(({ code }) => io.store.pairKiosk(code))
+    .then((cookie) => ({ ...seeOther("/kiosk"), cookies: cookie ? [kioskCookie(cookie)] : [] })),
+);
+
+const removeKiosk: PageHandler = (io, req) => io.store.removeKiosk(idOf(req, "kiosk"), idOf(req)).then(() => seeOther(`/setup/sites/${idOf(req)}?ok=removed`));
+
+const typesList: PageHandler = (io, req) =>
+  io.store.types(true).then((types) => io.store.inductions(true).then((inductions) => page(req, "types", "Visitor types", v.typesPage(types, inductions))));
+
+const typePage: PageHandler = (io, req) =>
+  io.store.type(idOf(req)).then((t) => {
+    if (!t) return notFound("visitor type");
+    return io.store.inductions().then((inductions) => page(req, "types", t.name, v.typePage(t, inductions), backLink("/setup/types", "All types")));
   });
-  app.get("/setup/inductions/:id", async (c) => {
-    const i = await store.induction(idParam(c));
-    if (!i) return notFound(c, "induction");
-    return page(c, "inductions", i.title, v.inductionPage(i, []), html`<a class="btn ghost" href="/setup/inductions">All inductions</a>`);
+
+const saveType: PageHandler = (io, req) =>
+  io.store.type(idOf(req)).then((t) => {
+    if (!t) return notFound("visitor type");
+    return req.form().then((body) =>
+      io.store
+        .inductions(true)
+        .then((inductions) => io.store.saveType(editedType(t, body, inductions)))
+        .then(() => seeOther(`/setup/types/${t.id}?ok=saved`)),
+    );
   });
-  app.post("/setup/inductions/:id", async (c) => {
-    const i = await store.induction(idParam(c));
-    if (!i) return notFound(c, "induction");
-    const body = await form(c);
+
+const moveType: PageHandler = (io, req) => req.form().then((body) => io.store.moveType(idOf(req), moveDirection(body.by))).then(() => seeOther("/setup/types"));
+
+const inductionsList: PageHandler = (io, req) => io.store.inductions(true).then((all) => page(req, "inductions", "Inductions", v.inductionsPage(all)));
+
+const withInduction =
+  (next: (io: Io, req: PageRequest, i: Induction) => Answer | Promise<Answer>): PageHandler =>
+  (io, req) =>
+    io.store.induction(idOf(req)).then((i) => (i ? next(io, req, i) : notFound("induction")));
+
+const inductionView = withInduction((_, req, i) => page(req, "inductions", i.title, v.inductionPage(i, []), backLink("/setup/inductions", "All inductions")));
+
+const saveInduction = withInduction((io, req, i) =>
+  req.form().then((body) => {
     const questions = inductionQuestions(body);
     const next = editedInduction(i, body, questions);
     const problems = questionProblems(questions);
-    if (problems.length) return page(c, "inductions", i.title, v.inductionPage(next, problems), undefined, 400);
-    const changed = contentChanged(next, i);
-    await store.saveInduction(next, changed);
-    return c.redirect(`/setup/inductions/${i.id}?ok=saved`, 303);
+    if (problems.length) return page(req, "inductions", i.title, v.inductionPage(next, problems), undefined, 400);
+    return io.store.saveInduction(next, contentChanged(next, i)).then(() => seeOther(`/setup/inductions/${i.id}?ok=saved`));
+  }),
+);
+
+const previewInduction = withInduction((io, _, i) =>
+  io.store.settings().then((s): Answer => {
+    const home = `/setup/inductions/${i.id}`;
+    const body = inductionPreview({ base: "/setup/preview", ind: i, draft: "", total: 3, at: 1, video: true, homeHref: home });
+    return { html: kioskLayout({ s, title: i.title, body, home }) };
+  }),
+);
+
+const attaching =
+  (path: string, attach: (io: Io, id: number, upload: string | null) => PromiseLike<unknown>): PageHandler =>
+  (io, req) =>
+    req.upload().then((body) =>
+      Promise.resolve(attach(io, idOf(req), uploadIdFrom(body.upload_id))).then((): Answer => {
+        const scripted = req.header("content-type")?.includes("json");
+        return scripted ? { json: { ok: true } } : seeOther(`${path}/${idOf(req)}?ok=saved`);
+      }),
+    );
+
+const inductionVideo = attaching("/setup/inductions", (io, id, upload) => io.store.setInductionVideo(id, upload));
+const certificate = attaching("/setup/contractors", (io, id, upload) => io.store.setCertificate(id, upload));
+
+const startUpload = (io: Io, request: object): Promise<Answer> =>
+  io.whiskApi<{ id: string; url: string; fields: Record<string, string> }>("/uploads", request).then(
+    (up) => ({ json: up }),
+    (err: unknown) => {
+      io.log.error({ err: String(err) }, "upload refused");
+      return { json: { error: "The upload could not start. Try again." }, status: 502 };
+    },
+  );
+
+const setupUploadStart: PageHandler = (io, req) => {
+  if (io.demo) return { json: { error: "Uploads are off in the demo." }, status: 400 };
+  return req.json().then((body) => {
+    const upload = setupUpload(body as SetupUpload);
+    return upload.ok ? startUpload(io, upload.request) : { json: { error: upload.error }, status: 400 };
   });
-  app.get("/setup/inductions/:id/preview", async (c) => {
-    const i = await store.induction(idParam(c));
-    if (!i) return notFound(c, "induction");
-    return c.html(kioskLayout({ s: await store.settings(), title: i.title, body: inductionPreview({ base: "/setup/preview", ind: i, draft: "", total: 3, at: 1, video: true, homeHref: `/setup/inductions/${i.id}` }), home: `/setup/inductions/${i.id}` }));
-  });
-  app.post("/setup/inductions/:id/video", async (c) => {
-    const body = await c.req.parseBody();
-    const upload = uploadIdFrom(body.upload_id);
-    await store.setInductionVideo(idParam(c), upload);
-    const scripted = c.req.header("content-type")?.includes("json");
-    return scripted ? c.json({ ok: true }) : c.redirect(`/setup/inductions/${idParam(c)}?ok=saved`, 303);
+};
+
+const peopleList: PageHandler = (io, req) =>
+  io.store.people(true).then((people) => io.store.sites().then((sites) => page(req, "people", "Staff", v.peoplePage(people, sites))));
+
+const addPerson: PageHandler = (io, req) =>
+  req.form().then((body) => {
+    const p = editedPerson(body);
+    return when(p.name, () => io.store.addPerson(p.name, p.email, p.site)).then(() => seeOther("/setup/people?ok=added"));
   });
 
-  app.post("/setup/upload", async (c) => {
-    const demo = isDemo();
-    if (demo) return c.json({ error: "Uploads are off in the demo." }, 400);
-    const upload = setupUpload((await c.req.json().catch(() => ({}))) as SetupUpload);
-    if (!upload.ok) return c.json({ error: upload.error }, 400);
-    try {
-      const up = await whiskApi<{ id: string; url: string; fields: Record<string, string> }>("/uploads", upload.request);
-      return c.json(up);
-    } catch (err) {
-      log.error({ err: String(err) }, "upload refused");
-      return c.json({ error: "The upload could not start. Try again." }, 502);
-    }
+const savePerson: PageHandler = (io, req) =>
+  req.form().then((body) => {
+    const p = editedPerson(body);
+    return when(p.name, () => io.store.savePerson(idOf(req), p.name, p.email, p.site, p.archived)).then(() => seeOther("/setup/people?ok=saved"));
   });
 
-  app.get("/setup/people", async (c) => page(c, "people", "Staff", v.peoplePage(await store.people(true), await store.sites())));
-  app.post("/setup/people", async (c) => {
-    const body = await form(c);
-    const name = text(body.name, 120);
-    if (name) await store.addPerson(name, text(body.email, 200).toLowerCase(), posInt(body.site) || null);
-    return c.redirect("/setup/people?ok=added", 303);
-  });
-  app.post("/setup/people/:id", async (c) => {
-    const body = await form(c);
-    const name = text(body.name, 120);
-    if (name) await store.savePerson(idParam(c), name, text(body.email, 200).toLowerCase(), posInt(body.site) || null, bool(body.archived));
-    return c.redirect("/setup/people?ok=saved", 303);
+const contractorsList: PageHandler = (io, req) =>
+  io.store.settings().then((s) =>
+    io.store.companies(true).then((companies) => page(req, "contractors", "Contractors", v.contractorsPage(companies, localDay(io.now(), s.timezone), s.contractor_policy))),
+  );
+
+const withCompany =
+  (next: (io: Io, req: PageRequest, co: Company) => Answer | Promise<Answer>): PageHandler =>
+  (io, req) =>
+    io.store.company(idOf(req)).then((co) => (co ? next(io, req, co) : notFound("company")));
+
+const contractorView = withCompany((io, req, co) =>
+  io.store
+    .settings()
+    .then((s) => page(req, "contractors", co.name, v.contractorPage(co, localDay(io.now(), s.timezone)), backLink("/setup/contractors", "All contractors"))),
+);
+
+const saveContractor = withCompany((io, req, co) =>
+  req
+    .form()
+    .then((body) => io.store.saveCompany(editedCompany(co, body)))
+    .then(() => seeOther(`/setup/contractors/${co.id}?ok=saved`)),
+);
+
+const viewCertificate: PageHandler = (io, req) =>
+  io.store.company(idOf(req)).then((co) => {
+    if (!co?.certificate_upload_id) return notFound("certificate");
+    return io.whiskApi<{ url: string }>(`/uploads/${co.certificate_upload_id}`).then((up) => redirect(up.url));
   });
 
-  app.get("/setup/contractors", async (c) => {
-    const s = await store.settings();
-    return page(c, "contractors", "Contractors", v.contractorsPage(await store.companies(true), localDay(new Date(), s.timezone), s.contractor_policy));
-  });
-  app.post("/setup/contractors", async (c) => {
-    const name = text((await form(c)).name, 120);
-    if (!name) return c.redirect("/setup/contractors", 303);
-    return c.redirect(`/setup/contractors/${await store.addCompany(name)}?ok=added`, 303);
-  });
-  app.get("/setup/contractors/:id", async (c) => {
-    const co = await store.company(idParam(c));
-    if (!co) return notFound(c, "company");
-    const s = await store.settings();
-    return page(c, "contractors", co.name, v.contractorPage(co, localDay(new Date(), s.timezone)), html`<a class="btn ghost" href="/setup/contractors">All contractors</a>`);
-  });
-  app.post("/setup/contractors/:id", async (c) => {
-    const co = await store.company(idParam(c));
-    if (!co) return notFound(c, "company");
-    const body = await form(c);
-    await store.saveCompany({ id: co.id, name: text(body.name, 120) || co.name, contact_email: text(body.contact_email, 200), insurance_expires: dayOrNull(body.insurance_expires), licence_expires: dayOrNull(body.licence_expires), archived: bool(body.archived) });
-    return c.redirect(`/setup/contractors/${co.id}?ok=saved`, 303);
-  });
-  app.post("/setup/contractors/:id/certificate", async (c) => {
-    const body = await c.req.parseBody();
-    const upload = uploadIdFrom(body.upload_id);
-    await store.setCertificate(idParam(c), upload);
-    const scripted = c.req.header("content-type")?.includes("json");
-    return scripted ? c.json({ ok: true }) : c.redirect(`/setup/contractors/${idParam(c)}?ok=saved`, 303);
-  });
-  app.get("/setup/contractors/:id/certificate", async (c) => {
-    const co = await store.company(idParam(c));
-    if (!co?.certificate_upload_id) return notFound(c, "certificate");
-    const up = await whiskApi<{ url: string }>(`/uploads/${co.certificate_upload_id}`);
-    return c.redirect(up.url);
+type SettingsOptions = { s?: Settings; errors?: Record<string, string>; newKey?: string; keyError?: string; status?: 400 };
+
+const settingsView = (io: Io, req: PageRequest, opts: SettingsOptions = {}) =>
+  io
+    .all([opts.s ?? io.store.settings(), io.store.apiKeys().catch((err: unknown) => (io.log.error({ err: String(err) }, "api keys not loaded"), undefined))])
+    .then(([s, keys]) => {
+      const keysCard = v.apiKeysCard({ keys, base: io.publicUrl(), tz: s.timezone, now: io.now(), newKey: opts.newKey, error: opts.keyError, demo: io.demo });
+      return page(req, "settings", "Settings", html`${v.settingsPage(s, opts.errors ?? {}, io.demo)}${keysCard}`, undefined, opts.status);
+    });
+
+const settingsPage: PageHandler = (io, req) => settingsView(io, req);
+
+const makeApiKey: PageHandler = (io, req) =>
+  req.form().then((body) => {
+    const label = text(body.label, 80);
+    if (!label) return settingsView(io, req, { keyError: "Give the key a name, like the script or agent that will use it.", status: 400 });
+    const key = io.newKey();
+    return io.store
+      .addApiKey(label, key, actor(req.who))
+      .then(() => settingsView(io, req, { newKey: key }))
+      .then((answer) => ({ ...answer, headers: { "Cache-Control": "no-store" } }));
   });
 
-  const settingsView = async (c: C, opts: { s?: store.Settings; errors?: Record<string, string>; newKey?: string; keyError?: string; status?: 200 | 400 } = {}) => {
-    const [s, keys] = await Promise.all([opts.s ?? store.settings(), store.apiKeys().catch((err) => (log.error({ err: String(err) }, "api keys not loaded"), undefined))]);
-    const body = html`${v.settingsPage(s, opts.errors ?? {}, isDemo())}${v.apiKeysCard({ keys, base: baseUrl(), tz: s.timezone, now: new Date(), newKey: opts.newKey, error: opts.keyError, demo: isDemo() })}`;
-    return page(c, "settings", "Settings", body, undefined, opts.status ?? 200);
-  };
+const revokeApiKey: PageHandler = (io, req) => io.store.revokeApiKey(idOf(req)).then(() => seeOther("/setup/settings?ok=key_off#api"));
 
-  app.get("/setup/settings", (c) => settingsView(c));
-  app.post("/setup/settings/keys", async (c) => {
-    const label = text((await form(c)).label, 80);
-    if (!label) return settingsView(c, { keyError: "Give the key a name, like the script or agent that will use it.", status: 400 });
-    const key = makeKey(randomBytes);
-    await store.addApiKey(label, key, actor(who(c)));
-    c.header("Cache-Control", "no-store");
-    return settingsView(c, { newKey: key });
-  });
-  app.post("/setup/settings/keys/:id/revoke", async (c) => {
-    await store.revokeApiKey(idParam(c));
-    return c.redirect("/setup/settings?ok=key_off#api", 303);
-  });
-  app.post("/setup/settings", async (c) => {
-    const body = await form(c);
-    const s = await store.settings();
-    const next = editedSettings(body, s, isDemo(), isColor);
-    const errors = settingsErrors(next);
-    const invalid = Object.keys(errors).length;
-    if (invalid) return settingsView(c, { s: { ...s, ...next }, errors, status: 400 });
-    await store.saveSettings(next);
-    return c.redirect("/setup/settings?ok=saved", 303);
-  });
+const saveSettings: PageHandler = (io, req) =>
+  req.form().then((body) =>
+    io.store.settings().then((s) => {
+      const next = editedSettings(body, s, io.demo, isColor);
+      const errors = settingsErrors(next);
+      if (Object.keys(errors).length) return settingsView(io, req, { s: { ...s, ...next }, errors, status: 400 });
+      return io.store.saveSettings(next).then(() => seeOther("/setup/settings?ok=saved"));
+    }),
+  );
 
-  app.get("/setup/sent", async (c) => {
-    const s = await store.settings();
-    return page(c, "sent", "Sent", v.sentPage(await store.recentMessages(100), s.timezone, new Date()));
-  });
+const sent: PageHandler = (io, req) =>
+  io.store.settings().then((s) => io.store.recentMessages(100).then((messages) => page(req, "sent", "Sent", v.sentPage(messages, s.timezone, io.now()))));
+
+export const setupRoutes = (app: App, on: On) => {
+  app.use("/setup", on.guard(staffRefusal), on.guard(adminRefusal));
+  app.use("/setup/*", on.guard(staffRefusal), on.guard(adminRefusal));
+  app.get("/setup", on.page(() => redirect("/setup/sites")));
+
+  app.get("/setup/sites", on.page(sitesList));
+  app.post("/setup/sites", on.page(addSite));
+  app.get("/setup/sites/:id", on.page(sitePage));
+  app.post("/setup/sites/:id", on.page(saveSite));
+  app.post("/setup/sites/:id/new-poster", on.page(newPoster));
+  app.get("/setup/sites/:id/poster", on.page(poster));
+  app.post("/setup/sites/:id/kiosks", on.page(addKiosk));
+  app.post("/setup/sites/:id/this-device", on.page(thisDevice));
+  app.post("/setup/sites/:id/kiosks/:kiosk/delete", on.page(removeKiosk));
+
+  app.get("/setup/types", on.page(typesList));
+  app.post("/setup/types", on.page(addType));
+  app.get("/setup/types/:id", on.page(typePage));
+  app.post("/setup/types/:id", on.page(saveType));
+  app.post("/setup/types/:id/move", on.page(moveType));
+
+  app.get("/setup/inductions", on.page(inductionsList));
+  app.post("/setup/inductions", on.page(addInduction));
+  app.get("/setup/inductions/:id", on.page(inductionView));
+  app.post("/setup/inductions/:id", on.page(saveInduction));
+  app.get("/setup/inductions/:id/preview", on.page(previewInduction));
+  app.post("/setup/inductions/:id/video", on.page(inductionVideo));
+
+  app.post("/setup/upload", on.page(setupUploadStart));
+
+  app.get("/setup/people", on.page(peopleList));
+  app.post("/setup/people", on.page(addPerson));
+  app.post("/setup/people/:id", on.page(savePerson));
+
+  app.get("/setup/contractors", on.page(contractorsList));
+  app.post("/setup/contractors", on.page(addContractor));
+  app.get("/setup/contractors/:id", on.page(contractorView));
+  app.post("/setup/contractors/:id", on.page(saveContractor));
+  app.post("/setup/contractors/:id/certificate", on.page(certificate));
+  app.get("/setup/contractors/:id/certificate", on.page(viewCertificate));
+
+  app.get("/setup/settings", on.page(settingsPage));
+  app.post("/setup/settings/keys", on.page(makeApiKey));
+  app.post("/setup/settings/keys/:id/revoke", on.page(revokeApiKey));
+  app.post("/setup/settings", on.page(saveSettings));
+
+  app.get("/setup/sent", on.page(sent));
 };

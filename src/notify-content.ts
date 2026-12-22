@@ -1,4 +1,5 @@
-import type { Settings } from "./store.js";
+import { dayLabel } from "./model.js";
+import type { Message, Settings } from "./store.js";
 
 const escape = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
@@ -42,3 +43,38 @@ export const inviteLines = (i: InviteNotice) => [
   `Hi ${i.name.split(" ")[0]}, you're expected at ${i.site_name}${i.host_name ? ` to see ${i.host_name}` : ""}.`,
   "Fill in your details and do the site induction before you come, then type this code at reception:",
 ];
+
+export type Outgoing = Pick<Message, "channel" | "kind" | "to_addr" | "subject" | "html" | "text">;
+
+const emailOf = (s: Settings, kind: string, to: string, subject: string, heading: string, lines: string[], button?: { href: string; label: string }, big?: string): Outgoing | undefined =>
+  to ? { channel: "email", kind, to_addr: to, subject, html: emailHtml(s, heading, lines, button, big), text: emailText(heading, lines, button, big) } : undefined;
+
+export const chatOf = (s: Settings, kind: string, text: string): Outgoing | undefined =>
+  s.chat_webhook_url ? { channel: "chat", kind, to_addr: s.chat_webhook_url, subject: "", html: "", text } : undefined;
+
+export const arrivalMessages = (s: Settings, v: Arrival, host: { name: string; email: string } | undefined, base: string) => {
+  const words = arrivalWords(v, host);
+  return [
+    emailOf(s, "arrived", host?.email ?? "", words.subject, words.heading, words.lines, { href: `${base}/visits/${v.visit_id}`, label: "See the visit" }),
+    chatOf(s, "arrived", words.chat),
+  ];
+};
+
+export const inviteMessage = (s: Settings, i: InviteNotice, base: string) =>
+  emailOf(
+    s,
+    "invite",
+    i.email,
+    `Your visit to ${s.business_name} on ${dayLabel(i.expected_on)}`,
+    `See you on ${dayLabel(i.expected_on)}`,
+    inviteLines(i),
+    { href: `${base}/i/${i.token}`, label: "Get ready for your visit" },
+    i.code,
+  );
+
+export const expiringMessage = (s: Settings, names: string[], base: string) =>
+  names.length
+    ? emailOf(s, "expiring", s.admin_email, "Contractor documents expiring soon", "Contractor documents expiring soon", [`These lapse in the next two weeks: ${names.join(", ")}.`], { href: `${base}/setup/contractors`, label: "See contractors" })
+    : undefined;
+
+export const emailRequest = (m: Pick<Message, "to_addr" | "subject" | "html" | "text">, s: Settings) => ({ to: m.to_addr, subject: m.subject, html: m.html, text: m.text, from: senderOf(s), reply_to: s.admin_email || undefined });

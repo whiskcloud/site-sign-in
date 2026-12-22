@@ -1,6 +1,6 @@
 //purity:shell
 import { demoFunctions } from "./demo.js";
-import { expiryWarningDue, localDay, retentionCutoff } from "./model.js";
+import { companiesToWarn, localDay, retentionCutoff } from "./model.js";
 import { expiring, sendNow } from "./notify.js";
 import * as store from "./store.js";
 import { inngest } from "./whisk.js";
@@ -29,8 +29,8 @@ export const nightly = inngest.createFunction({ id: "nightly", triggers: [{ cron
   const warned = await step.run("warn-expiring-contractors", async () => {
     const s = await store.settings();
     const today = localDay(new Date(), s.timezone);
-    const due = (await store.companies()).filter((c) => expiryWarningDue(c, today));
-    if (!due.length || !s.admin_email) return 0;
+    const due = companiesToWarn(await store.companies(), today, s.admin_email);
+    if (!due.length) return 0;
     await expiring(s, due.map((c) => c.name));
     await store.markWarned(due.map((c) => c.id));
     return due.length;

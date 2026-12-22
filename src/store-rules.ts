@@ -6,3 +6,5 @@ export const movedTypes = (all: readonly { id: number }[], id: number, by: -1 | 
 };
 
 export const tooShortPhone = (phoneKey: string) => phoneKey.replace(/\D/g, "").length < 7;
+
+export const likePattern = (q: string) => `%${q}%`;

@@ -9,14 +9,16 @@ import { demoRoutes } from "./demo.js";
 import { demoLanding } from "./views/demo.js";
 import { functions } from "./functions.js";
 import { setupRoutes } from "./routes/setup.js";
-import { KIOSK_COOKIE, signInRoutes } from "./routes/signin.js";
+import { signInRoutes } from "./routes/signin.js";
+import { KIOSK_COOKIE } from "./signin-flow.js";
 import { staffRoutes } from "./routes/staff.js";
 import * as store from "./store.js";
 import { kioskLayout } from "./views/layout.js";
 import { js } from "./views/scripts.js";
 import { css } from "./views/styles.js";
-import { identify, notFound, who, type Env } from "./web.js";
-import { isProbe, reference, uploadedFile } from "./values.js";
+import { notFound } from "./answers.js";
+import { identify, on, send, who, type Env } from "./web.js";
+import { isProbe, reference, stopDelay, uploadedFile } from "./values.js";
 import { devStub, env, inngest, log } from "./whisk.js";
 
 if (process.env.SENTRY_DSN) {
@@ -97,11 +99,11 @@ app.route("/api/v1", api as never);
 app.all("/api/*", (c) => c.json({ error: { code: "NOT_FOUND", message: "There is no such API endpoint.", fix: "GET /api/v1 lists the endpoints." } }, 404));
 
 demoRoutes(app as never, async (c) => c.html(kioskLayout({ s: await store.settings(), title: "Site sign-in", body: demoLanding((await store.settings()).business_name), challenge: true })), KIOSK_COOKIE);
-signInRoutes(app);
-staffRoutes(app);
-setupRoutes(app);
+signInRoutes(app, on);
+staffRoutes(app, on);
+setupRoutes(app, on);
 
-app.notFound((c) => notFound(c));
+app.notFound((c) => send(c, notFound()));
 
 app.onError(async (err, c) => {
   log.error({ request_id: who(c).requestId, err: err.message, stack: err.stack }, "unhandled error");
@@ -121,7 +123,7 @@ const shutdown = () => {
     await sql.end({ timeout: 5 });
     process.exit(0);
   });
-  setTimeout(() => process.exit(1), (Number(process.env.WHISK_STOP_GRACE ?? 28) - 2) * 1000).unref();
+  setTimeout(() => process.exit(1), stopDelay(process.env.WHISK_STOP_GRACE)).unref();
 };
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);

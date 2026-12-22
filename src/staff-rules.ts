@@ -1,5 +1,5 @@
-import { addDays, inviteProblems, isDay } from "./model.js";
-import type { Invite } from "./store.js";
+import { addDays, csv, inviteProblems, isDay } from "./model.js";
+import type { Invite, VisitRow } from "./store.js";
 import { text } from "./values.js";
 
 export const chosenSite = (sites: readonly { id: number }[], wanted: number) => (sites.some((s) => s.id === wanted) ? wanted : null);
@@ -30,3 +30,30 @@ export const historyRange = (from: string, to: string, today: string) => ({
 
 export const csvQuery = (f: { from: string; to: string; site: number | null; type: string; q: string }) =>
   new URLSearchParams(Object.entries({ from: f.from, to: f.to, site: f.site ? String(f.site) : "", type: f.type, q: f.q }).filter(([, v]) => v)).toString();
+
+export const visitsShown = <V>(visits: readonly V[]) => ({ visits: visits.slice(0, 500), capped: visits.length > 500 });
+
+export const otherVisits = (visits: readonly unknown[]) => Math.max(0, visits.length - 1);
+
+export const visitsFile = (visits: readonly VisitRow[], f: { from: string; to: string; tz: string }) => {
+  const fmt = (d: Date | null) => (d ? new Intl.DateTimeFormat("sv-SE", { timeZone: f.tz, dateStyle: "short", timeStyle: "short" }).format(d) : "");
+  const body = csv(
+    ["Name", "Type", "Company", "Phone", "Email", "Host", "Site", "Signed in", "Signed out", "Signed out by", "Warning", "Answers", "Inductions"],
+    visits.map((v) => [
+      v.name,
+      v.type_name,
+      v.company,
+      v.phone,
+      v.email,
+      v.host_name ?? "",
+      v.site_name,
+      fmt(v.signed_in_at),
+      fmt(v.signed_out_at),
+      v.signed_out_by ?? "",
+      v.warning,
+      v.answers.map((a) => `${a.label}: ${a.answer}`).join("; "),
+      v.inductions.map((i) => `${i.title} v${i.version}`).join("; "),
+    ]),
+  );
+  return { body, headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="visits-${f.from}-to-${f.to}.csv"` } };
+};

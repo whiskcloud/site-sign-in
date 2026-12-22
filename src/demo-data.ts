@@ -1,4 +1,4 @@
-import { addDays, atLocal } from "./model.js";
+import { addDays, atLocal, passExpiry } from "./model.js";
 
 export const pick = <T>(r: () => number, xs: readonly T[]) => xs[Math.floor(r() * xs.length)];
 
@@ -76,12 +76,6 @@ export const hostSite = (index: number, siteIds: readonly number[]) => (index % 
 
 export const staffEmail = (name: string) => `${name.split(" ")[0].toLowerCase().normalize("NFD").replace(/[^a-z]/g, "")}@example.com`;
 
-export const siteWarning = (company: string) => (company === "Bright Scaffolding" ? "Bright Scaffolding: insurance expired" : "");
-
-export const staffSite = (index: number) => index % 2;
-
-export const phoneOrKiosk = (index: number) => (index % 3 === 1 ? "phone" : "kiosk");
-
 export const mayBeGuest = (demo: boolean, audience: string | undefined) => demo && audience !== "team";
 
 export const liveGuest = (g: { exp: number } | undefined, now: number) => (g && g.exp >= now ? g : undefined);
@@ -90,6 +84,67 @@ export const tickDue = (now: Date, last: number) => now.getTime() - last >= 3000
 
 export const readyForDay = (sites: number, visitors: number) => sites >= 2 && visitors > 0;
 
-export const staffAreIn = (day: string, staffAt: Date, now: Date) => isWorkday(day) && staffAt <= now;
-
 export const hasPassed = (at: Date | undefined, now: Date) => !!at && at <= now;
+
+type InductionRow = { id: number; title: string; version: number; valid_months: number };
+export type Known = {
+  sites: readonly { id: number }[];
+  types: ReadonlyMap<string, { id: number; induction_ids: number[] }>;
+  people: ReadonlyMap<string, { id: number }>;
+  visitors: ReadonlyMap<string, { id: number }>;
+  inductions: readonly InductionRow[];
+};
+
+export const byName = <T extends { name: string }>(rows: readonly T[]) => new Map(rows.map((x) => [x.name, x]));
+
+export const inductionsOf = (inductions: readonly InductionRow[], wanted: readonly number[]) => inductions.filter((i) => wanted.includes(i.id));
+
+export const samplePasses = (inductions: readonly InductionRow[], wanted: readonly number[], now: Date) => {
+  const passed = new Date(now.getTime() - 30 * 86400000);
+  return inductionsOf(inductions, wanted).map((i) => ({ induction: i.id, version: i.version, passed, expires: passExpiry(passed, i.valid_months) }));
+};
+
+export const visitRow = (k: Known, s: Sample, siteIndex: number, hostName: string | undefined) => {
+  const t = k.types.get(s.type)!;
+  return {
+    site: k.sites[siteIndex].id,
+    visitor: k.visitors.get(s.name)!.id,
+    type: t.id,
+    host: hostName ? k.people.get(hostName)!.id : null,
+    answers: s.work ? [{ label: "What work are you doing today?", answer: s.work }] : [],
+    done: inductionsOf(k.inductions, t.induction_ids).map((i) => ({ induction_id: i.id, title: i.title, version: i.version, score: 100 })),
+    warning: s.company === "Bright Scaffolding" ? "Bright Scaffolding: insurance expired" : "",
+  };
+};
+
+export const pastHistory = (day: string, r: () => number) => pastWorkdays(day).flatMap((d) => visitsThatDay(r).map(() => ({ ...pastVisit(r, d), source: pastSource(r) })));
+
+export const guestInvites = (k: Known, day: string) =>
+  expectedGuests.map(([name, company, inDays, site, host]) => ({
+    site_id: k.sites[site].id,
+    type_id: k.types.get(guestType(company))!.id,
+    host_id: k.people.get(host)!.id,
+    name,
+    email: "",
+    company,
+    expected_on: addDays(day, inDays),
+    created_by: "reception@example.com",
+  }));
+
+export const staffToday = (k: Known, day: string, now: Date) => {
+  const at = atLocal(day, "07:20", TZ);
+  if (!isWorkday(day) || at > now) return [];
+  return staffBoard.flatMap((name, i) => {
+    const p = k.people.get(name);
+    return p ? [{ site: k.sites[i % 2].id, person: p.id, name, token: `demo-${day}-staff-${i}`, inAt: new Date(at.getTime() + i * 7 * 60000) }] : [];
+  });
+};
+
+export const arrivalsToday = (k: Known, day: string, now: Date) =>
+  today.flatMap((a, i) => {
+    const s = samples.find((x) => x.name === a.who);
+    const inAt = atLocal(day, a.at, TZ);
+    if (!s || !k.visitors.get(s.name) || !hasPassed(inAt, now)) return [];
+    const outAt = a.leave ? atLocal(day, a.leave, TZ) : undefined;
+    return [{ sample: s, site: a.site, host: a.host, inAt, token: `demo-${day}-${i}`, source: i % 3 === 1 ? "phone" : "kiosk", leftAt: hasPassed(outAt, now) ? outAt : undefined }];
+  });

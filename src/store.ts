@@ -1,7 +1,8 @@
 //purity:shell
 import { createHash, randomBytes } from "node:crypto";
 import { sql } from "./db.js";
-import { movedTypes, tooShortPhone } from "./store-rules.js";
+import { likePattern, movedTypes, tooShortPhone } from "./store-rules.js";
+import { inviteCode } from "./model.js";
 import type { Ask, Company, Induction, Pass, Person, Question, Site, Visit, VisitorType } from "./model.js";
 
 export type Settings = {
@@ -129,14 +130,16 @@ export const visitById = async (id: number) => (await sql<VisitRow[]>`select ${v
 export const visitByToken = async (t: string) => (await sql<VisitRow[]>`select ${visitCols} from ${visitFrom} where v.token = ${t}`)[0];
 
 export type Filter = { from: string; to: string; site: number | null; type: string; q: string; tz: string };
-export const history = (f: Filter, limit: number, offset = 0) =>
-  sql<VisitRow[]>`select ${visitCols} from ${visitFrom}
+export const history = (f: Filter, limit: number, offset = 0) => {
+  const match = likePattern(f.q);
+  return sql<VisitRow[]>`select ${visitCols} from ${visitFrom}
     where v.signed_in_at >= (${f.from}::date)::timestamp at time zone ${f.tz}
       and v.signed_in_at < (${f.to}::date + 1)::timestamp at time zone ${f.tz}
       and (${f.site}::int is null or v.site_id = ${f.site})
       and (${f.type} = '' or v.type_name = ${f.type})
-      and (${f.q} = '' or v.name ilike ${"%" + f.q + "%"} or v.company ilike ${"%" + f.q + "%"})
+      and (${f.q} = '' or v.name ilike ${match} or v.company ilike ${match})
     order by v.signed_in_at desc, v.id desc limit ${limit} offset ${offset}`;
+};
 
 export const openVisitByPhone = async (siteId: number, phoneKey: string) => {
   const unusable = tooShortPhone(phoneKey);
@@ -268,7 +271,7 @@ export const kioskByCookie = async (cookie: string) =>
   (await sql<Kiosk[]>`update kiosks set last_seen_at = now() where token_hash = ${hash(cookie)} and paired_at is not null returning ${kioskCols}`)[0];
 
 export const addKiosk = async (siteId: number, name: string): Promise<{ id: number; code: string }> => {
-  const code = String(Math.floor(Math.random() * 900000) + 100000);
+  const code = inviteCode(Math.random);
   const [row] = await sql<{ id: number }[]>`insert into kiosks (site_id, name, pair_code, pair_expires) values (${siteId}, ${name}, ${code}, now() + interval '15 minutes')
     on conflict (pair_code) do nothing returning id`;
   return row ? { id: row.id, code } : addKiosk(siteId, name);

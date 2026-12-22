@@ -1,7 +1,7 @@
 //purity:shell
 import { isDemo } from "./demo.js";
-import { dayLabel, isPublicUrl } from "./model.js";
-import { arrivalWords, emailHtml, emailText, errorText, inviteLines, senderOf, unsent, type Arrival, type InviteNotice } from "./notify-content.js";
+import { isPublicUrl } from "./model.js";
+import { arrivalMessages, chatOf, emailRequest, errorText, expiringMessage, inviteMessage, unsent, type Arrival, type InviteNotice, type Outgoing } from "./notify-content.js";
 import { postJson } from "./outbound.js";
 import * as store from "./store.js";
 import type { Settings } from "./store.js";
@@ -20,13 +20,10 @@ const queue = async (m: Parameters<typeof store.addMessage>[0]) => {
   return id;
 };
 
-const email = (s: Settings, kind: string, to: string, subject: string, heading: string, lines: string[], button?: { href: string; label: string }, big?: string) =>
-  to ? queue({ channel: "email", kind, to_addr: to, subject, html: emailHtml(s, heading, lines, button, big), text: emailText(heading, lines, button, big) }) : undefined;
-
-const chat = (s: Settings, kind: string, text: string) => (s.chat_webhook_url ? queue({ channel: "chat", kind, to_addr: s.chat_webhook_url, subject: "", html: "", text }) : undefined);
+const post = (m: Outgoing | undefined) => (m ? queue(m) : undefined);
 
 const deliverEmail = async (m: store.Message, s: Settings) => {
-  await whiskApi("/email/send", { to: m.to_addr, subject: m.subject, html: m.html, text: m.text, from: senderOf(s), reply_to: s.admin_email || undefined });
+  await whiskApi("/email/send", emailRequest(m, s));
 };
 
 const deliverChat = async (m: store.Message) => {
@@ -58,29 +55,11 @@ export const sendNow = async (id: number, rethrow = true) => {
 };
 
 export const arrived = async (s: Settings, v: Arrival, host: { name: string; email: string } | undefined) => {
-  const words = arrivalWords(v, host);
-  await Promise.all([
-    host?.email ? email(s, "arrived", host.email, words.subject, words.heading, words.lines, { href: `${baseUrl()}/visits/${v.visit_id}`, label: "See the visit" }) : undefined,
-    chat(s, "arrived", words.chat),
-  ]);
+  await Promise.all(arrivalMessages(s, v, host, baseUrl()).map(post));
 };
 
-export const invited = (s: Settings, i: InviteNotice) =>
-  email(
-    s,
-    "invite",
-    i.email,
-    `Your visit to ${s.business_name} on ${dayLabel(i.expected_on)}`,
-    `See you on ${dayLabel(i.expected_on)}`,
-    inviteLines(i),
-    { href: `${baseUrl()}/i/${i.token}`, label: "Get ready for your visit" },
-    i.code,
-  );
+export const invited = (s: Settings, i: InviteNotice) => post(inviteMessage(s, i, baseUrl()));
 
-export const expiring = (s: Settings, names: string[]) =>
-  s.admin_email && names.length
-    ? email(s, "expiring", s.admin_email, "Contractor documents expiring soon", "Contractor documents expiring soon", [`These lapse in the next two weeks: ${names.join(", ")}.`], { href: `${baseUrl()}/setup/contractors`, label: "See contractors" })
-    : undefined;
+export const expiring = (s: Settings, names: string[]) => post(expiringMessage(s, names, baseUrl()));
 
-export const rollCallStarted = (s: Settings, siteName: string, by: string) => chat(s, "roll-call", `Roll call started at ${siteName} by ${by}.`);
-
+export const rollCallStarted = (s: Settings, siteName: string, by: string) => post(chatOf(s, "roll-call", `Roll call started at ${siteName} by ${by}.`));

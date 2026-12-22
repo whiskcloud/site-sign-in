@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { Inngest } from "inngest";
 import pino from "pino";
 import { devCall } from "./dev-stub.js";
+import { apiFailure, apiRequest, jsonHeaders, WhiskApiError, type ApiError } from "./whisk-rules.js";
 
 export const env = (name: string, fallback?: string): string => {
   const v = process.env[name] ?? fallback;
@@ -16,26 +17,15 @@ export { identity, canStaff, canAdmin, type Identity } from "./identity.js";
 
 export const appApi = (path: string) => env("WHISK_QUEUE_URL").replace(/\/events$/, "") + path;
 
-export type ApiError = { code: string; message: string; fix?: string };
+export type { ApiError } from "./whisk-rules.js";
 
-class WhiskApiError extends Error {
-  readonly api: ApiError | undefined;
-  constructor(message: string, api: ApiError | undefined) {
-    super(message);
-    this.api = api;
-  }
-}
-
-export const whiskApi = async <T>(path: string, body?: unknown, method = body === undefined ? "GET" : "POST"): Promise<T> => {
+export const whiskApi = async <T>(path: string, body?: unknown, method?: string): Promise<T> => {
+  const request = apiRequest(body, method);
   const stubbed = devStub();
-  if (stubbed) return (await devApi(path, body, method)) as T;
-  const res = await fetch(appApi(path), {
-    method,
-    headers: { "content-type": "application/json", authorization: `Bearer ${env("WHISK_SERVICE_TOKEN")}` },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  if (stubbed) return (await devApi(path, body, request.method)) as T;
+  const res = await fetch(appApi(path), { method: request.method, headers: jsonHeaders(env("WHISK_SERVICE_TOKEN")), body: request.body() });
   const json = (await res.json().catch(() => ({}))) as { error?: ApiError };
-  if (!res.ok) throw new WhiskApiError(json.error?.message ?? `Whisk API ${res.status}`, json.error);
+  if (!res.ok) throw apiFailure(res.status, json.error);
   return json as T;
 };
 
@@ -53,7 +43,7 @@ export const queueAvailable = () => !!process.env.WHISK_QUEUE_URL && !!process.e
 export const enqueue = async (name: string, data: unknown, dedupeKey?: string): Promise<void> => {
   const res = await fetch(env("WHISK_QUEUE_URL"), {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${env("WHISK_SERVICE_TOKEN")}` },
+    headers: jsonHeaders(env("WHISK_SERVICE_TOKEN")),
     body: JSON.stringify({ name, data, dedupe_key: dedupeKey }),
   });
   if (!res.ok) throw new Error(`enqueue ${name}: ${res.status} ${await res.text()}`);

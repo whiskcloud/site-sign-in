@@ -1,4 +1,5 @@
 import type { Admission, Checked, VisitorType } from "./model.js";
+import { posInt } from "./values.js";
 
 export type Status = 400 | 401 | 403 | 404 | 409 | 422;
 export type ApiError = { status: Status; code: string; message: string; fix: string };
@@ -58,7 +59,7 @@ export type Body = Readonly<Record<string, unknown>>;
 export const str = (v: unknown, max: number) => (typeof v === "string" ? v.replace(/\s+/g, " ").trim().slice(0, max) : typeof v === "number" ? String(v) : "");
 export const id = (v: unknown) => {
   const n = typeof v === "string" && /^\d+$/.test(v) ? Number(v) : v;
-  return typeof n === "number" && Number.isInteger(n) && n > 0 ? n : 0;
+  return typeof n === "number" ? posInt(n) : 0;
 };
 export const optionalId = (v: unknown): number | null | undefined => (v === undefined ? undefined : v === null || v === "" ? null : id(v) || NaN);
 
