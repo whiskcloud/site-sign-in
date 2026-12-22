@@ -1,5 +1,7 @@
+//purity:shell
 import { isDemo } from "./demo.js";
 import { dayLabel, isPublicUrl } from "./model.js";
+import { arrivalWords, emailHtml, emailText, errorText, inviteLines, senderOf, unsent, type Arrival, type InviteNotice } from "./notify-content.js";
 import { postJson } from "./outbound.js";
 import * as store from "./store.js";
 import type { Settings } from "./store.js";
@@ -7,28 +9,11 @@ import { enqueue, isPreview, log, queueAvailable, whiskApi } from "./whisk.js";
 
 export const baseUrl = () => (process.env.WHISK_PUBLIC_URL ?? `http://localhost:${process.env.PORT ?? 8080}`).replace(/\/$/, "");
 
-const escape = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-
-const emailHtml = (s: Settings, heading: string, lines: string[], button?: { href: string; label: string }, big?: string) =>
-  `<!doctype html><html><body style="margin:0;background:#f5f4f0;font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#1d1c1a">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:32px 16px">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;background:#fff;border-radius:16px;border:1px solid #e4e1d9">
-<tr><td style="padding:28px 32px 8px;font-weight:700;font-size:15px"><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${s.accent};margin-right:8px"></span>${escape(s.business_name)}</td></tr>
-<tr><td style="padding:8px 32px 28px">
-<h1 style="font-size:22px;line-height:1.3;margin:8px 0 12px">${escape(heading)}</h1>
-${lines.map((l) => `<p style="font-size:16px;line-height:1.55;margin:0 0 10px;color:#45423d">${escape(l)}</p>`).join("")}
-${big ? `<p style="font:700 34px/1.2 ui-monospace,Menlo,monospace;letter-spacing:.18em;margin:18px 0;color:#1d1c1a">${escape(big)}</p>` : ""}
-${button ? `<p style="margin:20px 0 0"><a href="${escape(button.href)}" style="display:inline-block;background:${s.accent};color:#fff;text-decoration:none;font-weight:600;padding:12px 20px;border-radius:10px">${escape(button.label)}</a></p>` : ""}
-</td></tr></table></td></tr></table></body></html>`;
-
-const emailText = (heading: string, lines: string[], button?: { href: string; label: string }, big?: string) =>
-  [heading, "", ...lines, ...(big ? ["", big] : []), ...(button ? ["", `${button.label}: ${button.href}`] : [])].join("\n");
-
 const queue = async (m: Parameters<typeof store.addMessage>[0]) => {
   const id = await store.addMessage(m);
   try {
-    if (queueAvailable() && !isPreview()) await enqueue("message.send", { message_id: id }, `message-${id}`);
-    else await sendNow(id, false);
+    const queued = queueAvailable() && !isPreview();
+    await (queued ? enqueue("message.send", { message_id: id }, `message-${id}`) : sendNow(id, false));
   } catch (err) {
     log.error({ err: String(err), message_id: id }, "message not queued");
   }
@@ -40,53 +25,54 @@ const email = (s: Settings, kind: string, to: string, subject: string, heading: 
 
 const chat = (s: Settings, kind: string, text: string) => (s.chat_webhook_url ? queue({ channel: "chat", kind, to_addr: s.chat_webhook_url, subject: "", html: "", text }) : undefined);
 
+const deliverEmail = async (m: store.Message, s: Settings) => {
+  await whiskApi("/email/send", { to: m.to_addr, subject: m.subject, html: m.html, text: m.text, from: senderOf(s), reply_to: s.admin_email || undefined });
+};
+
+const deliverChat = async (m: store.Message) => {
+  const safe = isPublicUrl(m.to_addr);
+  if (!safe) throw new Error("The Slack or Teams address must be an https address.");
+  const res = await postJson(m.to_addr, { "content-type": "application/json" }, JSON.stringify({ text: m.text }), 10_000);
+  if (!res.ok) throw new Error(`The chat app answered ${res.status}.`);
+};
+
 export const sendNow = async (id: number, rethrow = true) => {
-  const m = await store.message(id);
-  if (!m || m.status === "sent") return "done";
+  const m = unsent(await store.message(id));
+  if (!m) return "done";
   const s = await store.settings();
-  if (isDemo()) {
+  const demo = isDemo();
+  if (demo) {
     await store.markMessage(id, "demo", "Demo: recorded, not sent.");
     return "demo";
   }
+  const deliver = { email: () => deliverEmail(m, s), chat: () => deliverChat(m) };
   try {
-    if (m.channel === "email") {
-      const from = s.email_from ? `"${s.business_name.replace(/["\\\r\n]/g, "")}" <${s.email_from}>` : undefined;
-      await whiskApi("/email/send", { to: m.to_addr, subject: m.subject, html: m.html, text: m.text, from, reply_to: s.admin_email || undefined });
-    } else {
-      if (!isPublicUrl(m.to_addr)) throw new Error("The Slack or Teams address must be an https address.");
-      const res = await postJson(m.to_addr, { "content-type": "application/json" }, JSON.stringify({ text: m.text }), 10_000);
-      if (!res.ok) throw new Error(`The chat app answered ${res.status}.`);
-    }
+    await deliver[m.channel]();
     await store.markMessage(id, "sent");
     return "sent";
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    await store.markMessage(id, "failed", msg.slice(0, 500));
+    await store.markMessage(id, "failed", errorText(err).slice(0, 500));
     if (rethrow) throw err;
     return "failed";
   }
 };
 
-export const arrived = async (s: Settings, v: { name: string; company: string; type_name: string; site_name: string; warning: string; visit_id: number }, host: { name: string; email: string } | undefined) => {
-  const who = v.company ? `${v.name} from ${v.company}` : v.name;
-  const lines = [`${who} has signed in at ${v.site_name}.`, ...(v.warning ? [`Heads up: ${v.warning}.`] : [])];
+export const arrived = async (s: Settings, v: Arrival, host: { name: string; email: string } | undefined) => {
+  const words = arrivalWords(v, host);
   await Promise.all([
-    host?.email ? email(s, "arrived", host.email, `${who} is here`, `${v.name} is here to see you`, lines, { href: `${baseUrl()}/visits/${v.visit_id}`, label: "See the visit" }) : undefined,
-    chat(s, "arrived", `${v.type_name}: ${who} signed in at ${v.site_name}${host ? ` to see ${host.name}` : ""}.${v.warning ? ` Heads up: ${v.warning}.` : ""}`),
+    host?.email ? email(s, "arrived", host.email, words.subject, words.heading, words.lines, { href: `${baseUrl()}/visits/${v.visit_id}`, label: "See the visit" }) : undefined,
+    chat(s, "arrived", words.chat),
   ]);
 };
 
-export const invited = (s: Settings, i: { name: string; email: string; expected_on: string; site_name: string; host_name: string | null; code: string; token: string }) =>
+export const invited = (s: Settings, i: InviteNotice) =>
   email(
     s,
     "invite",
     i.email,
     `Your visit to ${s.business_name} on ${dayLabel(i.expected_on)}`,
     `See you on ${dayLabel(i.expected_on)}`,
-    [
-      `Hi ${i.name.split(" ")[0]}, you're expected at ${i.site_name}${i.host_name ? ` to see ${i.host_name}` : ""}.`,
-      "Fill in your details and do the site induction before you come, then type this code at reception:",
-    ],
+    inviteLines(i),
     { href: `${baseUrl()}/i/${i.token}`, label: "Get ready for your visit" },
     i.code,
   );

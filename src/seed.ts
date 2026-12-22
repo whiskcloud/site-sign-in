@@ -1,3 +1,4 @@
+//purity:shell
 import type { Sql } from "postgres";
 import type { Ask, Question } from "./model.js";
 
@@ -51,7 +52,7 @@ const typesToAdd: SeedType[] = [
 
 export const seed = async (sql: Sql, siteName = "Main office"): Promise<boolean> => {
   const [{ n }] = await sql<{ n: number }[]>`select count(*)::int as n from sites`;
-  if (n > 0) return false;
+  if (n) return false;
   await sql.begin(async (tx) => {
     await tx`insert into sites (name, poster_token) values (${siteName}, ${(await import("node:crypto")).randomBytes(9).toString("base64url")})`;
     const [visitor] = await tx<{ id: number }[]>`insert into inductions (title, body, valid_months) values ('Visitor safety', ${visitorRules}, 12) returning id`;

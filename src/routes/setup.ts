@@ -1,15 +1,17 @@
+//purity:shell
 import { randomBytes } from "node:crypto";
 import { setCookie } from "hono/cookie";
 import { makeKey } from "../api-model.js";
 import { html } from "hono/html";
 import { isDemo } from "../demo.js";
-import { isColor, isDay, isPublicUrl, localDay, questionProblems, type Question } from "../model.js";
+import { isColor, localDay, questionProblems } from "../model.js";
 import { baseUrl } from "../notify.js";
+import { chosenInductions, contentChanged, dayOrNull, editedInduction, editedSettings, inductionQuestions, moveDirection, pairedCount, settingsErrors, setupUpload, typeQuestions, uploadIdFrom, type SetupUpload } from "../setup-rules.js";
 import * as store from "../store.js";
 import { inductionPage as inductionPreview } from "../views/kiosk.js";
 import { kioskLayout } from "../views/layout.js";
 import * as v from "../views/setup.js";
-import { actor, adminOnly, all, bool, flash, form, idParam, notFound, posInt, render, staffOnly, text, who, type App, type C } from "../web.js";
+import { actor, adminOnly, bool, flash, form, idParam, notFound, posInt, render, staffOnly, text, who, type App, type C } from "../web.js";
 import { log, whiskApi } from "../whisk.js";
 import { KIOSK_COOKIE, posterUrl, qr } from "./signin.js";
 
@@ -23,7 +25,7 @@ export const setupRoutes = (app: App) => {
 
   app.get("/setup/sites", async (c) => {
     const sites = await store.sites(true);
-    const counts = new Map(await Promise.all(sites.map(async (s) => [s.id, (await store.kiosks(s.id)).filter((k) => k.paired_at).length] as [number, number])));
+    const counts = new Map(await Promise.all(sites.map(async (s) => [s.id, pairedCount(await store.kiosks(s.id))] as [number, number])));
     return page(c, "sites", "Sites", v.sitesPage(sites, counts));
   });
   app.post("/setup/sites", async (c) => {
@@ -32,7 +34,7 @@ export const setupRoutes = (app: App) => {
     return c.redirect(`/setup/sites/${await store.addSite(name, "")}?ok=added`, 303);
   });
 
-  const sitePage = async (c: C, pairing?: { code: string }) => {
+  const sitePage = async (c: C, pairing?: { code: string }): Promise<Response> => {
     const site = await store.site(idParam(c));
     if (!site) return notFound(c, "site");
     const s = await store.settings();
@@ -97,8 +99,7 @@ export const setupRoutes = (app: App) => {
     const t = await store.type(idParam(c));
     if (!t) return notFound(c, "visitor type");
     const body = await form(c);
-    const known = new Set((await store.inductions(true)).map((i) => i.id));
-    const questions = Array.from({ length: 12 }, (_, i) => ({ label: text(body[`q${i}`], 160), required: bool(body[`q${i}_required`]) })).filter((q) => q.label);
+    const inductionIds = chosenInductions(body, await store.inductions(true));
     await store.saveType({
       ...t,
       name: text(body.name, 80) || t.name,
@@ -109,14 +110,14 @@ export const setupRoutes = (app: App) => {
       ask_host: bool(body.ask_host),
       photo: bool(body.photo),
       contractor: bool(body.contractor),
-      questions,
-      induction_ids: all(body.inductions).map(Number).filter((id) => known.has(id)),
+      questions: typeQuestions(body),
+      induction_ids: inductionIds,
       archived: bool(body.archived),
     });
     return c.redirect(`/setup/types/${t.id}?ok=saved`, 303);
   });
   app.post("/setup/types/:id/move", async (c) => {
-    await store.moveType(idParam(c), Number((await form(c)).by) < 0 ? -1 : 1);
+    await store.moveType(idParam(c), moveDirection((await form(c)).by));
     return c.redirect("/setup/types", 303);
   });
 
@@ -135,16 +136,11 @@ export const setupRoutes = (app: App) => {
     const i = await store.induction(idParam(c));
     if (!i) return notFound(c, "induction");
     const body = await form(c);
-    const questions: Question[] = Array.from({ length: 20 }, (_, n) => {
-      const choices = [0, 1, 2, 3].map((j) => text(body[`q${n}_c${j}`], 200));
-      const kept = choices.filter(Boolean);
-      const answer = Number(body[`q${n}_answer`]);
-      return { prompt: text(body[`q${n}`], 300), choices: kept, answer: Number.isInteger(answer) && choices[answer] ? kept.indexOf(choices[answer]) : -1 };
-    }).filter((q) => q.prompt);
-    const next = { ...i, title: text(body.title, 120) || i.title, body: text(body.body, 20000), questions, pass_mark: posInt(body.pass_mark) || 100, valid_months: Math.max(0, Math.min(60, Number(body.valid_months) || 0)), archived: bool(body.archived) };
+    const questions = inductionQuestions(body);
+    const next = editedInduction(i, body, questions);
     const problems = questionProblems(questions);
     if (problems.length) return page(c, "inductions", i.title, v.inductionPage(next, problems), undefined, 400);
-    const changed = next.body !== i.body || JSON.stringify(next.questions) !== JSON.stringify(i.questions);
+    const changed = contentChanged(next, i);
     await store.saveInduction(next, changed);
     return c.redirect(`/setup/inductions/${i.id}?ok=saved`, 303);
   });
@@ -155,24 +151,19 @@ export const setupRoutes = (app: App) => {
   });
   app.post("/setup/inductions/:id/video", async (c) => {
     const body = await c.req.parseBody();
-    const upload = typeof body.upload_id === "string" && /^[A-Za-z0-9_-]{6,64}$/.test(body.upload_id) ? body.upload_id : null;
+    const upload = uploadIdFrom(body.upload_id);
     await store.setInductionVideo(idParam(c), upload);
-    return c.req.header("content-type")?.includes("json") ? c.json({ ok: true }) : c.redirect(`/setup/inductions/${idParam(c)}?ok=saved`, 303);
+    const scripted = c.req.header("content-type")?.includes("json");
+    return scripted ? c.json({ ok: true }) : c.redirect(`/setup/inductions/${idParam(c)}?ok=saved`, 303);
   });
 
   app.post("/setup/upload", async (c) => {
-    if (isDemo()) return c.json({ error: "Uploads are off in the demo." }, 400);
-    const b = (await c.req.json().catch(() => ({}))) as { filename?: string; content_type?: string; size?: number; kind?: string };
-    const video = b.kind === "video";
-    const type = String(b.content_type ?? "");
-    if (video ? !type.startsWith("video/") : !(type === "application/pdf" || type.startsWith("image/"))) return c.json({ error: video ? "Choose a video." : "Choose a PDF or a photo." }, 400);
+    const demo = isDemo();
+    if (demo) return c.json({ error: "Uploads are off in the demo." }, 400);
+    const upload = setupUpload((await c.req.json().catch(() => ({}))) as SetupUpload);
+    if (!upload.ok) return c.json({ error: upload.error }, 400);
     try {
-      const up = await whiskApi<{ id: string; url: string; fields: Record<string, string> }>("/uploads", {
-        filename: String(b.filename ?? "file").slice(0, 120),
-        content_type: type,
-        max_bytes: video ? 2_000_000_000 : 20_000_000,
-        ...(video ? { visibility: "public" } : {}),
-      });
+      const up = await whiskApi<{ id: string; url: string; fields: Record<string, string> }>("/uploads", upload.request);
       return c.json(up);
     } catch (err) {
       log.error({ err: String(err) }, "upload refused");
@@ -213,15 +204,15 @@ export const setupRoutes = (app: App) => {
     const co = await store.company(idParam(c));
     if (!co) return notFound(c, "company");
     const body = await form(c);
-    const day = (x: unknown) => (typeof x === "string" && isDay(x) ? x : null);
-    await store.saveCompany({ id: co.id, name: text(body.name, 120) || co.name, contact_email: text(body.contact_email, 200), insurance_expires: day(body.insurance_expires), licence_expires: day(body.licence_expires), archived: bool(body.archived) });
+    await store.saveCompany({ id: co.id, name: text(body.name, 120) || co.name, contact_email: text(body.contact_email, 200), insurance_expires: dayOrNull(body.insurance_expires), licence_expires: dayOrNull(body.licence_expires), archived: bool(body.archived) });
     return c.redirect(`/setup/contractors/${co.id}?ok=saved`, 303);
   });
   app.post("/setup/contractors/:id/certificate", async (c) => {
     const body = await c.req.parseBody();
-    const upload = typeof body.upload_id === "string" && /^[A-Za-z0-9_-]{6,64}$/.test(body.upload_id) ? body.upload_id : null;
+    const upload = uploadIdFrom(body.upload_id);
     await store.setCertificate(idParam(c), upload);
-    return c.req.header("content-type")?.includes("json") ? c.json({ ok: true }) : c.redirect(`/setup/contractors/${idParam(c)}?ok=saved`, 303);
+    const scripted = c.req.header("content-type")?.includes("json");
+    return scripted ? c.json({ ok: true }) : c.redirect(`/setup/contractors/${idParam(c)}?ok=saved`, 303);
   });
   app.get("/setup/contractors/:id/certificate", async (c) => {
     const co = await store.company(idParam(c));
@@ -231,7 +222,7 @@ export const setupRoutes = (app: App) => {
   });
 
   const settingsView = async (c: C, opts: { s?: store.Settings; errors?: Record<string, string>; newKey?: string; keyError?: string; status?: 200 | 400 } = {}) => {
-    const [s, keys] = await Promise.all([opts.s ? Promise.resolve(opts.s) : store.settings(), store.apiKeys().catch((err) => (log.error({ err: String(err) }, "api keys not loaded"), undefined))]);
+    const [s, keys] = await Promise.all([opts.s ?? store.settings(), store.apiKeys().catch((err) => (log.error({ err: String(err) }, "api keys not loaded"), undefined))]);
     const body = html`${v.settingsPage(s, opts.errors ?? {}, isDemo())}${v.apiKeysCard({ keys, base: baseUrl(), tz: s.timezone, now: new Date(), newKey: opts.newKey, error: opts.keyError, demo: isDemo() })}`;
     return page(c, "settings", "Settings", body, undefined, opts.status ?? 200);
   };
@@ -252,34 +243,10 @@ export const setupRoutes = (app: App) => {
   app.post("/setup/settings", async (c) => {
     const body = await form(c);
     const s = await store.settings();
-    const next = {
-      business_name: text(body.business_name, 80),
-      accent: isColor(text(body.accent, 7)) ? text(body.accent, 7) : s.accent,
-      timezone: (() => {
-        const z = text(body.timezone, 60);
-        try {
-          new Intl.DateTimeFormat("en-US", { timeZone: z });
-          return z;
-        } catch {
-          return s.timezone;
-        }
-      })(),
-      privacy_note: text(body.privacy_note, 600),
-      photos: bool(body.photos),
-      badges: bool(body.badges),
-      retention_months: Math.max(1, Math.min(120, posInt(body.retention_months) || 12)),
-      contractor_policy: body.contractor_policy === "block" ? ("block" as const) : ("warn" as const),
-      chat_webhook_url: isDemo() ? s.chat_webhook_url : text(body.chat_webhook_url, 500),
-      email_from: isDemo() ? s.email_from : text(body.email_from, 200).toLowerCase(),
-      admin_email: isDemo() ? s.admin_email : text(body.admin_email, 200).toLowerCase(),
-    };
-    const errors = {
-      ...(next.business_name ? {} : { business_name: "Enter a name." }),
-      ...(next.chat_webhook_url && !isPublicUrl(next.chat_webhook_url) ? { chat_webhook_url: "Use the https address Slack or Teams gave you." } : {}),
-      ...(next.email_from && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(next.email_from) ? { email_from: "Check the address." } : {}),
-      ...(next.admin_email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(next.admin_email) ? { admin_email: "Check the address." } : {}),
-    };
-    if (Object.keys(errors).length) return settingsView(c, { s: { ...s, ...next }, errors, status: 400 });
+    const next = editedSettings(body, s, isDemo(), isColor);
+    const errors = settingsErrors(next);
+    const invalid = Object.keys(errors).length;
+    if (invalid) return settingsView(c, { s: { ...s, ...next }, errors, status: 400 });
     await store.saveSettings(next);
     return c.redirect("/setup/settings?ok=saved", 303);
   });

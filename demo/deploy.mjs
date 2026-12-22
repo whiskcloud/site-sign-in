@@ -1,3 +1,4 @@
+//purity:shell
 import { execFileSync } from "node:child_process";
 import { cp, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";

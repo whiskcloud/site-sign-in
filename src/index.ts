@@ -1,10 +1,12 @@
+//purity:shell
 import { serve as nodeServe } from "@hono/node-server";
 import { Hono } from "hono";
 import { serve as inngestServe } from "inngest/hono";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { api } from "./api.js";
 import { sql } from "./db.js";
-import { demoLanding, demoRoutes } from "./demo.js";
+import { demoRoutes } from "./demo.js";
+import { demoLanding } from "./views/demo.js";
 import { functions } from "./functions.js";
 import { setupRoutes } from "./routes/setup.js";
 import { KIOSK_COOKIE, signInRoutes } from "./routes/signin.js";
@@ -14,6 +16,7 @@ import { kioskLayout } from "./views/layout.js";
 import { js } from "./views/scripts.js";
 import { css } from "./views/styles.js";
 import { identify, notFound, who, type Env } from "./web.js";
+import { isProbe, reference, uploadedFile } from "./values.js";
 import { devStub, env, inngest, log } from "./whisk.js";
 
 if (process.env.SENTRY_DSN) {
@@ -24,7 +27,10 @@ if (process.env.SENTRY_DSN) {
 const app = new Hono<Env>();
 
 app.use("*", identify);
-app.use("*", async (c, next) => (c.req.method === "POST" && c.req.query("_probe") ? c.body(null, 204) : next()));
+app.use("*", async (c, next) => {
+  const probe = isProbe(c.req.method, c.req.query("_probe"));
+  return probe ? c.body(null, 204) : next();
+});
 app.use("*", async (c, next) => {
   const started = Date.now();
   await next();
@@ -70,13 +76,14 @@ app.get("/assets/fonts/:file", (c) => {
 const inngestHandler = inngestServe({ client: inngest, functions });
 app.on(["GET", "POST", "PUT"], "/.whisk/inngest", (c) => inngestHandler(c));
 
-if (devStub()) {
+const stubbed = devStub();
+if (stubbed) {
   const dir = "/tmp/visitors-dev-storage";
   await mkdir(dir, { recursive: true });
   const safe = (id: string) => id.replace(/[^A-Za-z0-9_-]/g, "");
   app.post("/.dev/storage/:id", async (c) => {
-    const file = (await c.req.parseBody()).file;
-    if (!(file instanceof File)) return c.text("no file", 400);
+    const file = uploadedFile((await c.req.parseBody()).file);
+    if (!file) return c.text("no file", 400);
     await writeFile(`${dir}/${safe(c.req.param("id"))}`, new Uint8Array(await file.arrayBuffer()));
     return c.body(null, 204);
   });
@@ -99,7 +106,7 @@ app.notFound((c) => notFound(c));
 app.onError(async (err, c) => {
   log.error({ request_id: who(c).requestId, err: err.message, stack: err.stack }, "unhandled error");
   if (process.env.SENTRY_DSN) (await import("@sentry/node")).captureException(err);
-  const ref = who(c).requestId.replace(/[^A-Za-z0-9_-]/g, "") || "none";
+  const ref = reference(who(c).requestId);
   return c.html(
     `<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>Something went wrong</title><body style="font-family:system-ui;max-width:36rem;margin:4rem auto;padding:0 1rem"><h1>Something went wrong</h1><p>Try again in a moment. If it keeps happening, quote ${ref}.</p><p><a href="javascript:history.back()">Go back</a></p></body>`,
     500,

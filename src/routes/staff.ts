@@ -1,6 +1,8 @@
+//purity:shell
 import { demoTick } from "../demo.js";
-import { addDays, csv, dayLabel, inviteCode, inviteProblems, isDay, localDay, rollCall, tally } from "../model.js";
+import { csv, dayLabel, inviteCode, localDay, rollCall, tally } from "../model.js";
 import { baseUrl, invited, rollCallStarted } from "../notify.js";
+import { canMark, chosenSite, csvQuery, dueToday, expectedStatus, historyRange, invitedFlash, inviteErrors, inviteValues, sitesShown } from "../staff-rules.js";
 import * as store from "../store.js";
 import { expectedPage, onSitePage, rollCallPage, visitPage, visitsPage } from "../views/staff.js";
 import { actor, adminOnly, flash, form, idParam, notFound, posInt, render, staffOnly, text, who, type App, type C } from "../web.js";
@@ -9,7 +11,7 @@ import { canAdmin } from "../whisk.js";
 const siteFilter = async (c: C) => {
   const sites = await store.sites();
   const id = Number(c.req.query("site"));
-  return { sites, site: sites.some((s) => s.id === id) ? id : null };
+  return { sites, site: chosenSite(sites, id) };
 };
 
 export const staffRoutes = (app: App) => {
@@ -23,13 +25,13 @@ export const staffRoutes = (app: App) => {
     const [visits, expected, rollCalls] = await Promise.all([
       store.onSite(site),
       store.invitesFrom(today, site),
-      Promise.all((site ? [site] : sites.map((x) => x.id)).map((id) => store.openRollCall(id))),
+      Promise.all(sitesShown(site, sites).map((id) => store.openRollCall(id))),
     ]);
     c.header("Cache-Control", "no-store");
     return render(
       c,
       "On site",
-      onSitePage({ sites, site, visits, tally: tally(visits), expected: expected.filter((i) => i.expected_on === today), rollCalls: rollCalls.filter((r) => !!r), tz: s.timezone, now, flash: flash(c), dayLabel: dayLabel(today) }),
+      onSitePage({ sites, site, visits, tally: tally(visits), expected: dueToday(expected, today), rollCalls: rollCalls.filter((r) => !!r), tz: s.timezone, now, flash: flash(c), dayLabel: dayLabel(today) }),
       { nav: "onsite" },
     );
   });
@@ -57,7 +59,8 @@ export const staffRoutes = (app: App) => {
   app.post("/rollcall/:id/mark/:visit", async (c) => {
     const rc = await store.rollCallById(idParam(c));
     const v = await store.visitById(idParam(c, "visit"));
-    if (rc && !rc.ended_at && v && v.site_id === rc.site_id) await store.mark(rc.id, v.id, (await form(c)).safe === "1", actor(who(c)));
+    const open = canMark(rc, v);
+    if (open) await store.mark(open.rollCall.id, open.visit.id, (await form(c)).safe === "1", actor(who(c)));
     return c.redirect(`/rollcall/${idParam(c)}`, 303);
   });
 
@@ -70,7 +73,7 @@ export const staffRoutes = (app: App) => {
     const s = await store.settings();
     const today = localDay(new Date(), s.timezone);
     const [invites, sites, types, hosts] = await Promise.all([store.invitesFrom(today, null), store.sites(), store.types(), store.people()]);
-    return render(c, "Expected", expectedPage({ invites, sites, types, hosts, today, tz: s.timezone, flash: flash(c), errors, values, dayLabel, baseUrl: baseUrl() }), { nav: "expected", status: Object.keys(errors).length ? 400 : 200 });
+    return render(c, "Expected", expectedPage({ invites, sites, types, hosts, today, tz: s.timezone, flash: flash(c), errors, values, dayLabel, baseUrl: baseUrl() }), { nav: "expected", status: expectedStatus(errors) });
   };
 
   app.get("/expected", (c) => expected(c));
@@ -79,13 +82,11 @@ export const staffRoutes = (app: App) => {
     const body = await form(c);
     const s = await store.settings();
     const today = localDay(new Date(), s.timezone);
-    const values = Object.fromEntries(["name", "email", "company", "day", "site", "type", "host"].map((k) => [k, text(body[k], 200)]));
+    const values = inviteValues(body);
     const site = await store.site(posInt(values.site));
-    const errors = {
-      ...inviteProblems({ name: values.name, email: values.email, day: values.day }, today),
-      ...(!site ? { form: "Add a site first, under Setup." } : {}),
-    };
-    if (Object.keys(errors).length || !site) return expected(c, errors, values);
+    const errors = inviteErrors(values, today, !!site);
+    const invalid = Object.keys(errors).length;
+    if (invalid || !site) return expected(c, errors, values);
     const type = await store.type(posInt(values.type));
     const host = await store.person(posInt(values.host));
     const id = await store.addInvite(
@@ -94,7 +95,7 @@ export const staffRoutes = (app: App) => {
     );
     const inv = await store.invite(id);
     if (inv?.email) await invited(s, inv);
-    return c.redirect(`/expected?ok=${inv?.email ? "invited" : "invited_no_email"}`, 303);
+    return c.redirect(`/expected?ok=${invitedFlash(inv)}`, 303);
   });
 
   app.post("/expected/:id/delete", async (c) => {
@@ -105,8 +106,7 @@ export const staffRoutes = (app: App) => {
   const filterOf = async (c: C) => {
     const s = await store.settings();
     const today = localDay(new Date(), s.timezone);
-    const from = isDay(c.req.query("from") ?? "") ? c.req.query("from")! : addDays(today, -30);
-    const to = isDay(c.req.query("to") ?? "") ? c.req.query("to")! : today;
+    const { from, to } = historyRange(c.req.query("from") ?? "", c.req.query("to") ?? "", today);
     const { site } = await siteFilter(c);
     return { s, f: { from, to, site, type: text(c.req.query("type"), 80), q: text(c.req.query("q"), 80), tz: s.timezone } };
   };
@@ -114,7 +114,7 @@ export const staffRoutes = (app: App) => {
   app.get("/visits", async (c) => {
     const { s, f } = await filterOf(c);
     const [visits, sites, types] = await Promise.all([store.history(f, 501), store.sites(), store.types(true)]);
-    const qs = new URLSearchParams(Object.entries({ from: f.from, to: f.to, site: f.site ? String(f.site) : "", type: f.type, q: f.q }).filter(([, v]) => v)).toString();
+    const qs = csvQuery(f);
     return render(c, "History", visitsPage({ visits: visits.slice(0, 500), sites, types, f, tz: s.timezone, now: new Date(), capped: visits.length > 500, csvHref: `/visits.csv?${qs}` }), { nav: "visits" });
   });
 

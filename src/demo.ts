@@ -1,8 +1,10 @@
+//purity:shell
 import { createHmac } from "node:crypto";
 import type { Context, Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-import { html } from "hono/html";
 import { sql } from "./db.js";
+import { expectedGuests, guestType, hasPassed, hostSite, liveGuest, mayBeGuest, pastSource, pastVisit, pastWorkdays, phoneOrKiosk, readyForDay, samples, siteWarning, staffAreIn, staffBoard, staffEmail, staffSite, tickDue, today, TZ, visitsThatDay, hosts, type Sample } from "./demo-data.js";
+import { isTeam } from "./values.js";
 import { addDays, atLocal, localDay, passExpiry, seal, unseal } from "./model.js";
 import { seed } from "./seed.js";
 import * as store from "./store.js";
@@ -11,12 +13,12 @@ import { inngest, type Identity } from "./whisk.js";
 export const isDemo = () => process.env.DEMO === "1";
 
 const GUEST = "guest";
-const TZ = "America/New_York";
 
 export const demoWho = async (c: Context): Promise<Identity | undefined> => {
-  if (!isDemo() || c.req.header("x-whisk-audience") === "team") return undefined;
-  const g = unseal<{ exp: number }>(await store.secret(), getCookie(c, GUEST));
-  if (!g || g.exp < Date.now()) return undefined;
+  const possible = mayBeGuest(isDemo(), c.req.header("x-whisk-audience"));
+  if (!possible) return undefined;
+  const g = liveGuest(unseal<{ exp: number }>(await store.secret(), getCookie(c, GUEST)), Date.now());
+  if (!g) return undefined;
   return { audience: "team", userId: "demo-guest", email: "guest@example.com", name: "Guest", groups: [], roles: ["member", "admin"], requestId: c.req.header("x-whisk-request-id") ?? "" };
 };
 
@@ -24,8 +26,13 @@ const cookie = (c: Context, name: string, value: string, days: number) =>
   setCookie(c, name, value, { httpOnly: true, secure: true, sameSite: "Lax", path: "/", maxAge: days * 86400 });
 
 export const demoRoutes = (app: Hono, landing: (c: Context) => Promise<Response>, kioskCookie: string) => {
-  if (!isDemo()) return;
-  app.get("/", async (c, next) => ((await demoWho(c)) || c.req.header("x-whisk-audience") === "team" ? next() : landing(c)));
+  const demo = isDemo();
+  if (!demo) return;
+  app.get("/", async (c, next) => {
+    const guest = await demoWho(c);
+    const team = isTeam(c.req.header("x-whisk-audience"));
+    return guest || team ? next() : landing(c);
+  });
   app.post("/demo/start", async (c) => {
     cookie(c, GUEST, seal(await store.secret(), { exp: Date.now() + 7 * 86400000 }), 7);
     return c.redirect("/", 303);
@@ -41,18 +48,6 @@ export const demoRoutes = (app: Hono, landing: (c: Context) => Promise<Response>
   });
 };
 
-export const demoLanding = (business: string) => html`
-<section class="demo-hero wrap">
-  <span class="badge accent">Live demo</span>
-  <h1>${business}</h1>
-  <p class="lead">Visitor and contractor sign-in, running on Whisk.</p>
-  <div class="demo-actions">
-    <form method="post" action="/demo/kiosk"><button class="demo-card" type="submit"><b>Try the kiosk</b><span>What visitors see on the tablet</span></button></form>
-    <form method="post" action="/demo/start"><button class="demo-card" type="submit"><b>Look around</b><span>What reception and the team see</span></button></form>
-  </div>
-  <p class="muted small">Sample data. Nothing is sent. It all resets every night.</p>
-</section>`;
-
 const rng = (seedValue: number) => {
   let a = seedValue >>> 0;
   return () => {
@@ -63,42 +58,6 @@ const rng = (seedValue: number) => {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 };
-const pick = <T>(r: () => number, xs: readonly T[]) => xs[Math.floor(r() * xs.length)];
-
-const hosts = ["Sarah Mitchell", "Sam Patel", "Mei Chen", "Tom Fletcher", "Lucy Walsh", "Marcus Bennett", "Grace Kim"] as const;
-const staffBoard = ["Sarah Mitchell", "Sam Patel", "Tom Fletcher", "Grace Kim"] as const;
-
-type Sample = { name: string; company: string; phone: string; type: "Visitor" | "Contractor" | "Delivery" | "Interview"; work?: string };
-const samples: Sample[] = [
-  { name: "James Wilson", company: "Oakwood Plumbing", phone: "212-555-0142", type: "Contractor", work: "Replace the water heater" },
-  { name: "Kevin Walker", company: "Southern Electrical", phone: "212-555-0178", type: "Contractor", work: "Electrical safety inspection" },
-  { name: "Priya Sharma", company: "Northwind Accounting", phone: "212-555-0113", type: "Visitor" },
-  { name: "Olivia Brown", company: "Lakeside Insurance", phone: "212-555-0190", type: "Visitor" },
-  { name: "Daniel Ruiz", company: "Bright Scaffolding", phone: "212-555-0121", type: "Contractor", work: "Scaffold for the roof repair" },
-  { name: "Sophie Martin", company: "Swift Couriers", phone: "", type: "Delivery" },
-  { name: "Liam O'Connor", company: "Main Street Office Supplies", phone: "", type: "Delivery" },
-  { name: "Ana Silva", company: "", phone: "212-555-0167", type: "Interview" },
-  { name: "Ben Taylor", company: "Oakwood Plumbing", phone: "212-555-0155", type: "Contractor", work: "Fix the leaking faucet in the kitchen" },
-  { name: "Chloe Nguyen", company: "Pacific Design Studio", phone: "212-555-0109", type: "Visitor" },
-  { name: "Megan Parker", company: "Interstate Logistics", phone: "212-555-0184", type: "Visitor" },
-  { name: "Jack Robinson", company: "Southern Electrical", phone: "212-555-0136", type: "Contractor", work: "New sockets in the meeting room" },
-  { name: "Emily Clarke", company: "", phone: "212-555-0127", type: "Interview" },
-  { name: "Noah Singh", company: "Fresh Fruit Co", phone: "", type: "Delivery" },
-];
-
-const today: { who: string; at: string; leave?: string; site: 0 | 1; host?: string }[] = [
-  { who: "Sophie Martin", at: "07:55", leave: "08:05", site: 1 },
-  { who: "James Wilson", at: "08:10", site: 1, host: "Tom Fletcher" },
-  { who: "Kevin Walker", at: "08:40", leave: "12:20", site: 1, host: "Tom Fletcher" },
-  { who: "Priya Sharma", at: "09:05", leave: "10:30", site: 0, host: "Mei Chen" },
-  { who: "Daniel Ruiz", at: "09:30", site: 1, host: "Tom Fletcher" },
-  { who: "Olivia Brown", at: "10:15", site: 0, host: "Sarah Mitchell" },
-  { who: "Liam O'Connor", at: "11:00", leave: "11:10", site: 0 },
-  { who: "Ana Silva", at: "13:20", leave: "14:15", site: 0, host: "Lucy Walsh" },
-  { who: "Chloe Nguyen", at: "14:00", site: 0, host: "Sam Patel" },
-  { who: "Jack Robinson", at: "14:45", site: 1, host: "Grace Kim" },
-];
-
 const ids = async () => {
   const [sites, types, people, visitors, inductions] = await Promise.all([
     sql<{ id: number }[]>`select id from sites order by position, id`,
@@ -118,7 +77,7 @@ const insertVisit = async (k: Awaited<ReturnType<typeof ids>>, s: Sample, siteIn
   await sql`insert into visits (site_id, visitor_id, type_id, type_name, host_id, name, company, phone, answers, inductions, source, token, signed_in_at, signed_out_at, signed_out_by, warning)
     values (${k.sites[siteIndex].id}, ${k.visitors.get(s.name)!.id}, ${t.id}, ${s.type}, ${hostName ? k.people.get(hostName)!.id : null}, ${s.name}, ${s.company}, ${s.phone},
       ${sql.json(answers as never)}, ${sql.json(done as never)}, ${source}, ${token}, ${inAt}, ${outAt}, ${outBy},
-      ${s.company === "Bright Scaffolding" ? "Bright Scaffolding: insurance expired" : ""})
+      ${siteWarning(s.company)})
     on conflict (token) do nothing`;
 };
 
@@ -133,8 +92,7 @@ const sample = async (now: Date) => {
   const siteIds = (await sql<{ id: number }[]>`select id from sites order by position, id`).map((r) => r.id);
   await sql`insert into kiosks (site_id, name, token_hash, paired_at) values (${siteIds[0]}, 'Reception tablet', ${store.hash(kioskToken(await store.secret()))}, now())`;
   for (const [i, name] of hosts.entries()) {
-    const email = `${name.split(" ")[0].toLowerCase().normalize("NFD").replace(/[^a-z]/g, "")}@example.com`;
-    await sql`insert into people (name, email, site_id) values (${name}, ${email}, ${i % 3 === 0 ? siteIds[1] : siteIds[0]})`;
+    await sql`insert into people (name, email, site_id) values (${name}, ${staffEmail(name)}, ${hostSite(i, siteIds)})`;
   }
   await sql`insert into companies (name, contact_email, insurance_expires, licence_expires) values
     ('Oakwood Plumbing', 'office@example.com', ${addDays(day, 170)}, ${addDays(day, 260)}),
@@ -154,32 +112,15 @@ const sample = async (now: Date) => {
   }
   const k = await ids();
   const r = rng(Number(day.replace(/-/g, "")));
-  for (let back = 30; back >= 1; back--) {
-    const d = addDays(day, -back);
-    const dow = new Date(`${d}T00:00:00Z`).getUTCDay();
-    if (dow === 0 || dow === 6) continue;
-    const n = 3 + Math.floor(r() * 6);
-    for (let j = 0; j < n; j++) {
-      const s = pick(r, samples);
-      const startMin = 7 * 60 + 30 + Math.floor(r() * 8 * 60);
-      const stay = s.type === "Delivery" ? 5 + Math.floor(r() * 10) : 30 + Math.floor(r() * 300);
-      const hhmm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
-      const inAt = atLocal(d, hhmm(startMin), TZ);
-      const forgot = r() < 0.08;
-      const outAt = forgot ? atLocal(d, "23:00", TZ) : new Date(inAt.getTime() + stay * 60000);
-      const site = s.type === "Contractor" ? 1 : r() < 0.7 ? 0 : 1;
-      await insertVisit(k, s, site, s.type === "Delivery" ? undefined : pick(r, hosts), inAt, outAt, forgot ? "automatic" : r() < 0.6 ? "kiosk" : "phone", store.token(), r() < 0.7 ? "kiosk" : "phone");
+  for (const d of pastWorkdays(day)) {
+    for (const _ of visitsThatDay(r)) {
+      const v = pastVisit(r, d);
+      const token = store.token();
+      await insertVisit(k, v.sample, v.site, v.host, v.inAt, v.outAt, v.outBy, token, pastSource(r));
     }
   }
-  const expected = [
-    ["Ryan Morgan", "Interstate Logistics", 0, 0, "Sarah Mitchell"],
-    ["Hannah Lee", "Oakwood Plumbing", 0, 1, "Tom Fletcher"],
-    ["George Smith", "Lakeside Insurance", 1, 0, "Mei Chen"],
-    ["Isla Thompson", "", 2, 0, "Lucy Walsh"],
-    ["Mason Reid", "Southern Electrical", 3, 1, "Grace Kim"],
-  ] as const;
-  for (const [name, company, inDays, site, host] of expected) {
-    const type = k.types.get(company === "Oakwood Plumbing" || company === "Southern Electrical" ? "Contractor" : company ? "Visitor" : "Interview")!;
+  for (const [name, company, inDays, site, host] of expectedGuests) {
+    const type = k.types.get(guestType(company))!;
     await store.addInvite(
       { site_id: k.sites[site].id, type_id: type.id, host_id: k.people.get(host)!.id, name, email: "", company, expected_on: addDays(day, inDays), created_by: "reception@example.com" },
       () => String(100000 + Math.floor(Math.random() * 900000)),
@@ -189,30 +130,35 @@ const sample = async (now: Date) => {
 
 let lastTick = 0;
 export const demoTick = async (now = new Date()) => {
-  if (!isDemo() || now.getTime() - lastTick < 30000) return;
+  const due = isDemo() && tickDue(now, lastTick);
+  if (!due) return;
   lastTick = now.getTime();
   const day = localDay(now, TZ);
-  const dow = new Date(`${day}T00:00:00Z`).getUTCDay();
   const k = await ids();
-  if (k.sites.length < 2 || k.visitors.size === 0) return;
+  const ready = readyForDay(k.sites.length, k.visitors.size);
+  if (!ready) return;
   const staffAt = atLocal(day, "07:20", TZ);
-  if (dow !== 0 && dow !== 6 && staffAt <= now) {
+  const staffIn = staffAreIn(day, staffAt, now);
+  if (staffIn) {
     for (const [i, name] of staffBoard.entries()) {
       const p = k.people.get(name);
       if (!p) continue;
       await sql`insert into visits (site_id, person_id, type_name, name, source, token, signed_in_at)
-        values (${k.sites[i % 2].id}, ${p.id}, 'Staff', ${name}, 'kiosk', ${`demo-${day}-staff-${i}`}, ${new Date(staffAt.getTime() + i * 7 * 60000)})
+        values (${k.sites[staffSite(i)].id}, ${p.id}, 'Staff', ${name}, 'kiosk', ${`demo-${day}-staff-${i}`}, ${new Date(staffAt.getTime() + i * 7 * 60000)})
         on conflict (token) do nothing`;
     }
   }
   for (const [i, a] of today.entries()) {
     const s = samples.find((x) => x.name === a.who);
     const inAt = atLocal(day, a.at, TZ);
-    if (!s || !k.visitors.get(s.name) || inAt > now) continue;
+    const arrivedYet = hasPassed(inAt, now);
+    const known = s ? k.visitors.get(s.name) : undefined;
+    if (!s || !known || !arrivedYet) continue;
     const t = `demo-${day}-${i}`;
-    await insertVisit(k, s, a.site, a.host, inAt, null, null, t, i % 3 === 1 ? "phone" : "kiosk");
+    await insertVisit(k, s, a.site, a.host, inAt, null, null, t, phoneOrKiosk(i));
     const outAt = a.leave ? atLocal(day, a.leave, TZ) : undefined;
-    if (outAt && outAt <= now) await sql`update visits set signed_out_at = ${outAt}, signed_out_by = 'kiosk' where token = ${t} and signed_out_at is null`;
+    const gone = hasPassed(outAt, now);
+    if (outAt && gone) await sql`update visits set signed_out_at = ${outAt}, signed_out_by = 'kiosk' where token = ${t} and signed_out_at is null`;
   }
 };
 
@@ -227,7 +173,7 @@ export const reset = async (now = new Date()) => {
   await demoTick(now);
 };
 
-export const demoFunctions = () =>
-  isDemo()
-    ? [inngest.createFunction({ id: "demo-reset", triggers: [{ cron: "0 3 * * *" }] }, async ({ step }) => step.run("reset", () => reset().then(() => "reset")))]
-    : [];
+export const demoFunctions = () => {
+  const demo = isDemo();
+  return demo ? [inngest.createFunction({ id: "demo-reset", triggers: [{ cron: "0 3 * * *" }] }, async ({ step }) => step.run("reset", () => reset().then(() => "reset")))] : [];
+};

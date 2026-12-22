@@ -114,8 +114,8 @@ export const rollCallPage = (p: { site: Site; rc: RollCallRow; visits: VisitRow[
   </div>
   <div class="roll" data-live="8" data-live-key="list">
     ${p.visits.length === 0 ? html`<div class="empty">${icon.check}<h2>Nobody is signed in here</h2></div>` : ""}
-    ${[...p.visits]
-      .sort((a, b) => Number(p.safe.has(a.id)) - Number(p.safe.has(b.id)) || a.name.localeCompare(b.name))
+    ${p.visits
+      .toSorted((a, b) => Number(p.safe.has(a.id)) - Number(p.safe.has(b.id)) || a.name.localeCompare(b.name))
       .map(
         (v) => html`<form method="post" action="/rollcall/${p.rc.id}/mark/${v.id}" class="${p.safe.has(v.id) ? "safe" : ""}" data-roll>
           <input type="hidden" name="safe" value="${p.safe.has(v.id) ? "0" : "1"}">

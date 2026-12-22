@@ -1,3 +1,4 @@
+//purity:shell
 import { demoFunctions } from "./demo.js";
 import { expiryWarningDue, localDay, retentionCutoff } from "./model.js";
 import { expiring, sendNow } from "./notify.js";

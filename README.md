@@ -136,6 +136,8 @@ The code is small and plain on purpose.
 ```
 src/model.ts         every decision, as pure functions: inductions due, grading, contractor
                      checks, the sign-in form, roll calls, times. Start here.
+src/*-rules.ts       pure: the decisions the routes, API and store act on
+                     (a file starting //purity:shell does I/O; the rest only compute)
 src/store.ts         one small SQL query per function
 src/routes/signin.ts the visitor's steps, shared by the kiosk, phone, invite and staff board
 src/routes/staff.ts  on site, roll call, expected visitors, history

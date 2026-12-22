@@ -1,3 +1,4 @@
+//purity:shell
 import postgres from "postgres";
 import { env } from "./whisk.js";
 

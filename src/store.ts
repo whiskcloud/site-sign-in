@@ -1,5 +1,7 @@
+//purity:shell
 import { createHash, randomBytes } from "node:crypto";
 import { sql } from "./db.js";
+import { movedTypes, tooShortPhone } from "./store-rules.js";
 import type { Ask, Company, Induction, Pass, Person, Question, Site, Visit, VisitorType } from "./model.js";
 
 export type Settings = {
@@ -78,11 +80,7 @@ export const saveType = (t: VisitorType) =>
 export const moveType = (id: number, by: -1 | 1) =>
   sql.begin(async (tx) => {
     const all = await tx<{ id: number }[]>`select id from visitor_types order by position, id`;
-    const i = all.findIndex((t) => t.id === id);
-    const j = i + by;
-    if (i < 0 || j < 0 || j >= all.length) return;
-    const order = all.map((t) => t.id).map((t, k) => (k === i ? all[j].id : k === j ? all[i].id : t));
-    await Promise.all(order.map((t, k) => tx`update visitor_types set position = ${k} where id = ${t}`));
+    await Promise.all(movedTypes(all, id, by).map((t, k) => tx`update visitor_types set position = ${k} where id = ${t}`));
   });
 
 const companyCols = sql`id, name, contact_email, insurance_expires::text, licence_expires::text, certificate_upload_id, archived`;
@@ -140,11 +138,13 @@ export const history = (f: Filter, limit: number, offset = 0) =>
       and (${f.q} = '' or v.name ilike ${"%" + f.q + "%"} or v.company ilike ${"%" + f.q + "%"})
     order by v.signed_in_at desc, v.id desc limit ${limit} offset ${offset}`;
 
-export const openVisitByPhone = async (siteId: number, phoneKey: string) =>
-  phoneKey.replace(/\D/g, "").length < 7
+export const openVisitByPhone = async (siteId: number, phoneKey: string) => {
+  const unusable = tooShortPhone(phoneKey);
+  return unusable
     ? undefined
     : (await sql<VisitRow[]>`select ${visitCols} from ${visitFrom} where v.site_id = ${siteId} and v.signed_out_at is null and v.person_id is null
         and regexp_replace(regexp_replace(v.phone, '[^0-9]', '', 'g'), '^1([0-9]{10})$', '\\1') = ${phoneKey} order by v.signed_in_at desc limit 1`)[0];
+};
 
 export const visitsOf = (visitorId: number) => sql<VisitRow[]>`select ${visitCols} from ${visitFrom} where v.visitor_id = ${visitorId} order by v.signed_in_at desc`;
 
@@ -249,11 +249,12 @@ export const inviteByCode = async (code: string, siteId: number, day: string) =>
 export const invite = async (id: number) => (await sql<Invite[]>`select ${inviteCols} from ${inviteFrom} where i.id = ${id}`)[0];
 
 export const addInvite = async (i: { site_id: number; type_id: number | null; host_id: number | null; name: string; email: string; company: string; expected_on: string; created_by: string }, code: () => string) => {
-  for (let attempt = 0; attempt < 8; attempt++) {
+  for (const _ of Array.from({ length: 8 })) {
     const rows = await sql<{ id: number }[]>`insert into invites (site_id, type_id, host_id, name, email, company, expected_on, code, token, created_by)
       values (${i.site_id}, ${i.type_id}, ${i.host_id}, ${i.name}, ${i.email}, ${i.company}, ${i.expected_on}, ${code()}, ${token()}, ${i.created_by})
       on conflict (code) do nothing returning id`;
-    if (rows[0]) return rows[0].id;
+    const [row] = rows;
+    if (row) return row.id;
   }
   throw new Error("could not find a free invite code");
 };

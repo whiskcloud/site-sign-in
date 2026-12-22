@@ -1,6 +1,8 @@
+//purity:shell
 import { randomBytes } from "node:crypto";
 import { Inngest } from "inngest";
 import pino from "pino";
+import { devCall } from "./dev-stub.js";
 
 export const env = (name: string, fallback?: string): string => {
   const v = process.env[name] ?? fallback;
@@ -10,45 +12,30 @@ export const env = (name: string, fallback?: string): string => {
 
 export const log = pino({ level: process.env.LOG_LEVEL ?? "info", base: { app: process.env.WHISK_APP_NAME } });
 
-export type Identity = {
-  audience: "anonymous" | "team" | "customer" | "service";
-  userId?: string;
-  email?: string;
-  name?: string;
-  groups: string[];
-  roles: string[];
-  requestId: string;
-};
-
-const list = (v: string | undefined) => (v ?? "").split(",").filter(Boolean);
-
-export const identity = (h: (name: string) => string | undefined): Identity => ({
-  audience: (h("x-whisk-audience") as Identity["audience"]) ?? "anonymous",
-  userId: h("x-whisk-user-id"),
-  email: h("x-whisk-email"),
-  name: h("x-whisk-name"),
-  groups: list(h("x-whisk-groups")),
-  roles: list(h("x-whisk-roles")),
-  requestId: h("x-whisk-request-id") ?? "",
-});
-
-export const canStaff = (id: Identity) => id.audience === "team";
-export const canAdmin = (id: Identity) =>
-  canStaff(id) && (["owner", "admin"].some((r) => id.roles.includes(r)) || id.groups.includes("reception-admins"));
+export { identity, canStaff, canAdmin, type Identity } from "./identity.js";
 
 export const appApi = (path: string) => env("WHISK_QUEUE_URL").replace(/\/events$/, "") + path;
 
 export type ApiError = { code: string; message: string; fix?: string };
 
+class WhiskApiError extends Error {
+  readonly api: ApiError | undefined;
+  constructor(message: string, api: ApiError | undefined) {
+    super(message);
+    this.api = api;
+  }
+}
+
 export const whiskApi = async <T>(path: string, body?: unknown, method = body === undefined ? "GET" : "POST"): Promise<T> => {
-  if (devStub()) return (await devApi(path, body, method)) as T;
+  const stubbed = devStub();
+  if (stubbed) return (await devApi(path, body, method)) as T;
   const res = await fetch(appApi(path), {
     method,
     headers: { "content-type": "application/json", authorization: `Bearer ${env("WHISK_SERVICE_TOKEN")}` },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const json = (await res.json().catch(() => ({}))) as { error?: ApiError };
-  if (!res.ok) throw Object.assign(new Error(json.error?.message ?? `Whisk API ${res.status}`), { api: json.error });
+  if (!res.ok) throw new WhiskApiError(json.error?.message ?? `Whisk API ${res.status}`, json.error);
   return json as T;
 };
 
@@ -78,15 +65,20 @@ const devBase = () => process.env.WHISK_PUBLIC_URL ?? `http://localhost:${proces
 
 export const devApi = async (path: string, body: unknown, method: string): Promise<unknown> => {
   const b = (body ?? {}) as Record<string, string>;
-  if (path === "/uploads" && method === "POST") {
-    const id = `up${randomBytes(8).toString("hex")}`;
-    return { id, url: `${devBase()}/.dev/storage/${id}`, fields: { key: id } };
-  }
-  const up = /^\/uploads\/([A-Za-z0-9_-]+)$/.exec(path);
-  if (up && method === "GET") return { id: up[1], status: "clean", url: `${devBase()}/.dev/storage/${up[1]}` };
-  if (path === "/email/send") {
-    log.info({ to: b.to, subject: b.subject }, "dev: email not sent");
-    return { id: "dev" };
-  }
-  throw Object.assign(new Error(`No local stand-in for ${method} ${path}`), { api: { code: "DEV_STUB", message: "Not available locally." } });
+  const call = devCall(path, method);
+  const answers = {
+    "new-upload": () => {
+      const id = `up${randomBytes(8).toString("hex")}`;
+      return { id, url: `${devBase()}/.dev/storage/${id}`, fields: { key: id } };
+    },
+    upload: () => ({ id: call.id, status: "clean", url: `${devBase()}/.dev/storage/${call.id}` }),
+    email: () => {
+      log.info({ to: b.to, subject: b.subject }, "dev: email not sent");
+      return { id: "dev" };
+    },
+    unknown: () => {
+      throw new WhiskApiError(`No local stand-in for ${method} ${path}`, { code: "DEV_STUB", message: "Not available locally." });
+    },
+  };
+  return answers[call.kind]();
 };
